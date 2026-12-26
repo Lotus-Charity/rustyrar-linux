@@ -9,7 +9,7 @@
 > - Cửa sổ giải nén/nén nhanh đóng ngay khi xong.
 > - Gói `.deb` kèm menu chuột phải cho Nemo: `packaging/linux/build-deb.sh`.
 >
-> Cài đặt: `sudo apt install ./rustyrar_0.3.9_amd64.deb` (Linux Mint 21 trở lên, 64-bit). Các liên kết tải bên dưới là bản Windows của tác giả gốc.
+> **[Tải rustyrar_0.3.9_amd64.deb](https://github.com/Lotus-Charity/rustyrar-linux/raw/main/dist/rustyrar_0.3.9_amd64.deb)**, rồi chạy `sudo apt install ./rustyrar_0.3.9_amd64.deb` (Linux Mint 21 trở lên, 64-bit). Các liên kết tải bên dưới là bản Windows của tác giả gốc.
 
 <p align="center"><b>A fast, memory-safe archive manager for Windows and Linux.</b><br>
 Written in Rust. <a href="#linux">Build the native Linux app</a>.</p>
