@@ -213,27 +213,19 @@ fn walk_rar_archive(
     Ok(())
 }
 
-/// Entry name from the header. Windows keeps the wide field, other systems the narrow one.
+/// Entry name from the header. Always the wide field: UnRAR converts the narrow one with the
+/// C locale, which cuts a name off at its first non-ASCII letter on Linux.
 fn header_name(header: &sys::HeaderDataEx) -> String {
+    let raw = header.filename_w.iter().take_while(|c| **c != 0);
     #[cfg(windows)]
     {
-        let raw: Vec<u16> = header
-            .filename_w
-            .iter()
-            .take_while(|c| **c != 0)
-            .map(|c| *c as u16)
-            .collect();
+        let raw: Vec<u16> = raw.map(|c| *c as u16).collect();
         String::from_utf16_lossy(&raw)
     }
     #[cfg(not(windows))]
     {
-        let bytes: Vec<u8> = header
-            .filename
-            .iter()
-            .take_while(|c| **c != 0)
-            .map(|c| *c as u8)
-            .collect();
-        String::from_utf8_lossy(&bytes).into_owned()
+        raw.map(|c| char::from_u32(*c as u32).unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect()
     }
 }
 

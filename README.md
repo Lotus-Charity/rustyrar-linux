@@ -2,6 +2,15 @@
 
 <h1 align="center">RustyRAR</h1>
 
+> [!NOTE]
+> **Bản dành cho Linux Mint / Ubuntu.** Kho này dựa trên [Sujalx77/Rustyrar](https://github.com/Sujalx77/Rustyrar) (giấy phép MIT), không phải kho chính thức của tác giả. Thay đổi so với bản gốc:
+> - Sửa lỗi giải nén RAR làm cụt tên tệp có dấu tiếng Việt trên Linux.
+> - Dùng font hệ thống để hiển thị đủ chữ tiếng Việt.
+> - Cửa sổ giải nén/nén nhanh đóng ngay khi xong.
+> - Gói `.deb` kèm menu chuột phải cho Nemo: `packaging/linux/build-deb.sh`.
+>
+> Cài đặt: `sudo apt install ./rustyrar_0.3.9_amd64.deb` (Linux Mint 21 trở lên, 64-bit). Các liên kết tải bên dưới là bản Windows của tác giả gốc.
+
 <p align="center"><b>A fast, memory-safe archive manager for Windows and Linux.</b><br>
 Written in Rust. <a href="#linux">Build the native Linux app</a>.</p>
 

@@ -135,6 +135,35 @@ fn setup_fonts(ctx: &egui::Context) {
     }
 }
 
+/// egui's bundled font lacks many letters (for example Vietnamese), so prefer a
+/// system font and keep the bundled ones, then CJK, as fallbacks.
+#[cfg(target_os = "linux")]
+fn setup_fonts(ctx: &egui::Context) {
+    use egui::{FontData, FontDefinitions, FontFamily};
+    let first = |paths: &[&str]| paths.iter().find_map(|p| std::fs::read(p).ok());
+    let mut fonts = FontDefinitions::default();
+    if let Some(bytes) = first(&[
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+    ]) {
+        fonts.font_data.insert("system".into(), FontData::from_owned(bytes));
+        fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "system".into());
+        fonts.families.entry(FontFamily::Monospace).or_default().push("system".into());
+    }
+    if let Some(bytes) = first(&[
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+    ]) {
+        fonts.font_data.insert("cjk".into(), FontData::from_owned(bytes));
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            fonts.families.entry(family).or_default().push("cjk".into());
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ThemeMode {
     Dark,
@@ -296,7 +325,7 @@ struct RustyRarApp {
 
 impl RustyRarApp {
     fn new(cc: &eframe::CreationContext<'_>, mode: LaunchMode) -> Self {
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         setup_fonts(&cc.egui_ctx);
         let logo_tex = {
             let bytes = include_bytes!("../../../desktop/src-tauri/icons/128x128.png");
@@ -969,7 +998,7 @@ impl RustyRarApp {
     }
 
     /// Seconds a quick window stays open after a success before it closes.
-    const QUICK_AUTO_CLOSE_SECS: u64 = 3;
+    const QUICK_AUTO_CLOSE_SECS: u64 = 0;
 
     fn draw_quick_mode(&mut self, ctx: &egui::Context) {
         if let Some(prompt) = &mut self.password_prompt {

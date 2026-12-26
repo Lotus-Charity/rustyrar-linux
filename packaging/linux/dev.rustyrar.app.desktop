@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=RustyRAR
+GenericName=Archive Manager
+Exec=rustyrar-desktop %f
+Icon=dev.rustyrar.app
+Terminal=false
+Categories=Utility;Archiving;
+MimeType=application/zip;application/vnd.rar;application/x-7z-compressed;application/x-tar;application/gzip;application/x-compressed-tar;application/zstd;application/x-zstd-compressed-tar;
+GenericName[vi]=Trình quản lý tệp nén
+Comment=Create, browse and extract ZIP, RAR, 7Z, TAR, GZ and ZST archives
+Comment[vi]=Tạo, xem và giải nén tệp ZIP, RAR, 7Z, TAR, GZ, ZST
+Keywords=zip;rar;7z;tar;archive;extract;giải nén;nén;

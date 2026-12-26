@@ -1,0 +1,10 @@
+[Nemo Action]
+Name=RustyRAR: Compress to ZIP
+Name[vi]=RustyRAR: Nén thành ZIP
+Comment=RustyRAR: Compress to ZIP
+Comment[vi]=RustyRAR: Nén thành ZIP
+Exec=/usr/lib/rustyrar/rustyrar-menu compress %F
+Icon-Name=dev.rustyrar.app
+Selection=notnone
+Extensions=any;
+Quote=double

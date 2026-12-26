@@ -2623,6 +2623,7 @@ dependencies = [
  "tar",
  "thiserror 2.0.23",
  "unrar",
+ "unrar_sys",
  "walkdir",
  "zip",
  "zstd",

@@ -1,0 +1,10 @@
+[Nemo Action]
+Name=RustyRAR: Extract Here
+Name[vi]=RustyRAR: Giải nén tại đây
+Comment=RustyRAR: Extract Here
+Comment[vi]=RustyRAR: Giải nén tại đây
+Exec=/usr/lib/rustyrar/rustyrar-menu here %F
+Icon-Name=dev.rustyrar.app
+Selection=s
+Extensions=zip;rar;7z;tar;gz;tgz;zst;tzst;
+Quote=double

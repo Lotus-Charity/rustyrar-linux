@@ -1,0 +1,59 @@
+#!/usr/bin/python3
+"""Right-click helper for Nemo: never overwrites existing files without asking."""
+import html, json, os, re, subprocess, sys
+
+APP, CLI = "/usr/bin/rustyrar-desktop", "/usr/bin/rustyrar"
+LANG = os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG") or ""
+VI = LANG.startswith("vi")
+
+
+def confirm(name, dest):
+    text = (f"Một số tệp đã có sẵn trong:\n{dest}\n\nGiải nén “{name}” và ghi đè các tệp đó?" if VI else
+            f"Some files may already exist in:\n{dest}\n\nExtract “{name}” and overwrite them?")
+    return subprocess.call(["zenity", "--question", "--title=RustyRAR",
+                            "--width=420", f"--text={html.escape(text, quote=False)}"]) == 0
+
+
+def conflicts(archive, dest):
+    if not os.path.isdir(dest) or not os.listdir(dest):
+        return False
+    out = subprocess.run([CLI, "list", "--json", archive], stdin=subprocess.DEVNULL, capture_output=True)
+    try:
+        entries = json.loads(out.stdout)["entries"]
+    except (ValueError, KeyError):
+        return True  # cannot look inside (e.g. encrypted names): ask to be safe
+    return any(not e.get("isDir") and os.path.lexists(os.path.join(dest, e["path"].lstrip("/")))
+               for e in entries)
+
+
+def extract(flag, archive):
+    parent, name = os.path.split(archive)
+    dest = parent
+    if flag == "--to-folder":
+        stem = re.sub(r"(\.tar\.(gz|zst)|\.[^.]+)$", "", name, flags=re.I)
+        dest = os.path.join(parent, stem or name)
+    if conflicts(archive, dest) and not confirm(name, dest):
+        return
+    os.execv(APP, [APP, "extract", flag, archive])
+
+
+def compress(paths):
+    parent = os.path.dirname(paths[0])
+    base = os.path.basename(paths[0] if len(paths) == 1 else parent) or "archive"
+    out, n = os.path.join(parent, base + ".zip"), 2
+    while os.path.lexists(out):
+        out, n = os.path.join(parent, f"{base} ({n}).zip"), n + 1
+    os.execv(APP, [APP, "create", out, *paths])
+
+
+def main():
+    if len(sys.argv) < 3 or sys.argv[1] not in ("here", "folder", "compress"):
+        sys.exit("usage: rustyrar-menu here|folder|compress FILE...")
+    paths = [os.path.abspath(p) for p in sys.argv[2:]]
+    if sys.argv[1] == "compress":
+        compress(paths)
+    else:
+        extract("--here" if sys.argv[1] == "here" else "--to-folder", paths[0])
+
+
+main()

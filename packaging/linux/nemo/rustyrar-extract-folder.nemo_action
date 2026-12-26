@@ -1,0 +1,10 @@
+[Nemo Action]
+Name=RustyRAR: Extract to Folder
+Name[vi]=RustyRAR: Giải nén ra thư mục riêng
+Comment=RustyRAR: Extract to Folder
+Comment[vi]=RustyRAR: Giải nén ra thư mục riêng
+Exec=/usr/lib/rustyrar/rustyrar-menu folder %F
+Icon-Name=dev.rustyrar.app
+Selection=s
+Extensions=zip;rar;7z;tar;gz;tgz;zst;tzst;
+Quote=double
