@@ -1,15 +1,15 @@
 Package: rustyrar
-Version: 0.3.9-2
+Version: 0.3.19-1
 Architecture: amd64
 Maintainer: RustyRAR package <noreply@localhost>
 Installed-Size: 14764
 Section: utils
 Priority: optional
 Homepage: https://github.com/Sujalx77/Rustyrar
-Depends: libc6 (>= 2.35), libgl1, libegl1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2, fonts-noto-core | fonts-dejavu-core, zenity, python3
-Recommends: xdg-desktop-portal
+Depends: libc6 (>= 2.35), libgl1, libegl1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2, fonts-noto-core | fonts-dejavu-core, zenity, python3, xdg-utils, p7zip-full | 7zip
+Recommends: xdg-desktop-portal, lz4, lzip, lzop
 Suggests: rar
-Description: Archive manager for ZIP, RAR, 7Z, TAR, GZ and ZST
+Description: Archive manager for ZIP, RAR, 7Z, TAR, ISO, CAB, XZ and more
  RustyRAR browses, tests, creates and extracts archives, with AES-256
  encryption for ZIP and 7Z. Includes the desktop app, the "rustyrar"
  command line tool and right-click actions for the Nemo file manager.

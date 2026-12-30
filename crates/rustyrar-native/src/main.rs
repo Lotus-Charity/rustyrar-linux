@@ -2,19 +2,28 @@
 
 #[cfg(windows)]
 mod context_menu;
+#[cfg(windows)]
+mod drag_out;
 mod dialogs;
+#[cfg(target_os = "linux")]
+mod dnd;
 mod i18n;
+#[cfg(target_os = "macos")]
+mod macos_open;
+mod mica;
+mod tempfiles;
 #[cfg(windows)]
 mod updater;
 
 use eframe::egui::{
-    self, Align, Color32, Frame, Layout, Margin, RichText,
-    Rounding, ScrollArea, Stroke, Vec2,
+    self, Align, Align2, Color32, FontId, Frame, Id, Layout, Margin, Rect, RichText, Rounding,
+    ScrollArea, Sense, Stroke, UiBuilder, Vec2, pos2, vec2,
 };
+use mica::{ACCENT, Icon, Kind, Palette};
 use rustyrar_core::{
-    create_archive, extract_archive, list_archive, test_archive, ArchiveEntry, ArchiveFormat,
-    ArchiveListing, CancelToken, CompressionLevel, CreateOptions, ExtractOptions, ExtractTarget,
-    OperationSummary, ProgressTracker, RustyRarError, TestSummary,
+    create_archive, extract_archive, list_archive_with, test_archive, ArchiveEntry, ArchiveFormat,
+    ArchiveListing, CancelToken, CompressionLevel, CreateOptions, ExtractOptions, ExtractTarget, NameEncoding,
+    OperationSummary, PreviewContent, ProgressTracker, RustyRarError, TestSummary,
 };
 use i18n::Language;
 use std::path::PathBuf;
@@ -24,7 +33,7 @@ use std::thread;
 const APP_TITLE: &str = "RustyRAR";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_URL: &str = "https://github.com/Sujalx77/Rustyrar";
-const ACCENT: Color32 = Color32::from_rgb(234, 113, 40);
+const FILTER_ID: &str = "filter_entries";
 
 fn fmt_bytes(b: u64) -> String {
     const KB: f64 = 1024.0;
@@ -53,14 +62,110 @@ fn load_icon() -> Option<egui::IconData> {
     })
 }
 
+/// Temp folder that holds the files opened from an archive.
+fn open_temp_root() -> PathBuf {
+    std::env::temp_dir().join("RustyRAR").join("open")
+}
+
+/// Temp folder for the files this run opens from archives.
+fn open_temp_dir() -> PathBuf {
+    open_temp_root().join(std::process::id().to_string())
+}
+
+/// Temp folder that holds the files a drag takes out of the app.
+fn drag_temp_dir() -> PathBuf {
+    std::env::temp_dir()
+        .join("RustyRAR")
+        .join("drag")
+        .join(std::process::id().to_string())
+}
+
+/// Removes the temp folders of earlier runs, so the temp folder stays small.
+/// The folders of this run are kept.
+fn cleanup_old_open_dirs() {
+    let own = std::process::id().to_string();
+    let roots = [
+        open_temp_root(),
+        drag_temp_dir().parent().map(PathBuf::from).unwrap_or_default(),
+    ];
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy() == own {
+                continue;
+            }
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+}
+
+/// Removes the temp folders of this run when the app closes.
+fn cleanup_own_open_dir() {
+    for dir in [open_temp_dir(), drag_temp_dir()] {
+        let _ = std::fs::remove_dir_all(&dir);
+        if let Some(parent) = dir.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+    let _ = std::fs::remove_dir(std::env::temp_dir().join("RustyRAR"));
+}
+
+/// Commands of the toolbar, the menus and the details panel.
+#[derive(Clone, Copy)]
+enum Action {
+    Add,
+    Open,
+    ExtractHere,
+    ExtractFolder,
+    ExtractTo,
+    Smart,
+    Test,
+    SetNameEncoding(NameEncoding),
+    SaveUtf8Copy,
+    Find,
+    Info,
+    Settings,
+    ClearView,
+    /// Open the selected file with its default program.
+    OpenEntry,
+    #[cfg(any(windows, target_os = "linux"))]
+    DragOut,
+}
+
+/// Segoe UI keeps room under the letters, so centred text looks low. This moves every glyph up by
+/// a part of the font size, and the text of all controls sits in the middle.
 #[cfg(windows)]
-fn setup_fonts(ctx: &egui::Context) {
+const TEXT_LIFT: f32 = -0.064;
+
+fn setup_fonts(ctx: &egui::Context, lang: Language) {
+    use egui::FontFamily;
+    let mut fonts = system_fonts(lang);
+    // egui panics on a family that is not registered, so "semi" exists on every system.
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut semi = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    #[cfg(windows)]
+    if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\seguisb.ttf") {
+        let mut font = egui::FontData::from_owned(bytes);
+        font.tweak.y_offset_factor = TEXT_LIFT;
+        fonts.font_data.insert("segoe_semi".into(), font);
+        semi.insert(0, "segoe_semi".into());
+    }
+    fonts.families.insert(FontFamily::Name("semi".into()), semi);
+    ctx.set_fonts(fonts);
+}
+
+#[cfg(windows)]
+fn system_fonts(lang: Language) -> egui::FontDefinitions {
     use egui::{FontData, FontDefinitions, FontFamily};
     let mut fonts = FontDefinitions::default();
     if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\segoeui.ttf") {
-        fonts
-            .font_data
-            .insert("segoe".into(), FontData::from_owned(bytes));
+        let mut font = FontData::from_owned(bytes);
+        font.tweak.y_offset_factor = TEXT_LIFT;
+        fonts.font_data.insert("segoe".into(), font);
         fonts
             .families
             .entry(FontFamily::Proportional)
@@ -77,36 +182,59 @@ fn setup_fonts(ctx: &egui::Context) {
             .or_default()
             .insert(0, "consola".into());
     }
-    // Chinese, Japanese and Korean glyphs, so a Chinese interface shows no empty boxes.
+    // Chinese, Japanese and Korean glyphs, so a CJK interface shows no empty boxes.
     // Latin text still uses the fonts above, because these fonts are added last.
-    for path in [
+    // A Japanese interface gets a Japanese font first, so the glyph shapes fit.
+    let chinese = [
         "C:\\Windows\\Fonts\\Deng.ttf",
         "C:\\Windows\\Fonts\\simhei.ttf",
         "C:\\Windows\\Fonts\\msyh.ttc",
         "C:\\Windows\\Fonts\\simsun.ttc",
-    ] {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("cjk".into(), FontData::from_owned(bytes));
+    ];
+    let japanese = [
+        "C:\\Windows\\Fonts\\YuGothM.ttc",
+        "C:\\Windows\\Fonts\\meiryo.ttc",
+        "C:\\Windows\\Fonts\\msgothic.ttc",
+    ];
+    let order: [&[&str]; 2] = if lang == Language::Ja {
+        [&japanese, &chinese]
+    } else {
+        [&chinese, &japanese]
+    };
+    for group in order {
+        let found = group
+            .iter()
+            .find_map(|p| std::fs::read(p).ok().map(|bytes| (p, bytes)));
+        if let Some((path, bytes)) = found {
+            let name: String = path
+                .rsplit('\\')
+                .next()
+                .unwrap_or("cjk")
+                .to_owned();
+            let mut font = FontData::from_owned(bytes);
+            font.tweak.y_offset_factor = TEXT_LIFT;
+            if name == "YuGothM.ttc" {
+                // Yu Gothic sits higher than Segoe UI, so mixed text would not line up.
+                font.tweak.y_offset_factor += 0.28;
+            }
+            fonts.font_data.insert(name.clone().into(), font);
             fonts
                 .families
                 .entry(FontFamily::Proportional)
                 .or_default()
-                .push("cjk".into());
+                .push(name.clone().into());
             fonts
                 .families
                 .entry(FontFamily::Monospace)
                 .or_default()
-                .push("cjk".into());
-            break;
+                .push(name.into());
         }
     }
-    ctx.set_fonts(fonts);
+    fonts
 }
 
 #[cfg(target_os = "macos")]
-fn setup_fonts(ctx: &egui::Context) {
+fn system_fonts(_lang: Language) -> egui::FontDefinitions {
     use egui::{FontData, FontDefinitions, FontFamily};
     let candidates = [
         "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
@@ -129,16 +257,16 @@ fn setup_fonts(ctx: &egui::Context) {
                 .entry(FontFamily::Monospace)
                 .or_default()
                 .push("cjk".into());
-            ctx.set_fonts(fonts);
             break;
         }
     }
+    fonts
 }
 
 /// egui's bundled font lacks many letters (for example Vietnamese), so prefer a
 /// system font and keep the bundled ones, then CJK, as fallbacks.
-#[cfg(target_os = "linux")]
-fn setup_fonts(ctx: &egui::Context) {
+#[cfg(not(any(windows, target_os = "macos")))]
+fn system_fonts(_lang: Language) -> egui::FontDefinitions {
     use egui::{FontData, FontDefinitions, FontFamily};
     let first = |paths: &[&str]| paths.iter().find_map(|p| std::fs::read(p).ok());
     let mut fonts = FontDefinitions::default();
@@ -161,13 +289,49 @@ fn setup_fonts(ctx: &egui::Context) {
             fonts.families.entry(family).or_default().push("cjk".into());
         }
     }
-    ctx.set_fonts(fonts);
+    fonts
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ThemeMode {
+    /// Follows the light or dark setting of the operating system.
+    System,
     Dark,
     Light,
+}
+
+impl ThemeMode {
+    /// Every mode with its name in the options menu.
+    const ALL: [(ThemeMode, &str); 3] = [
+        (ThemeMode::System, "System Theme"),
+        (ThemeMode::Light, "Light Theme"),
+        (ThemeMode::Dark, "Dark Theme"),
+    ];
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SplitPreset {
+    None,
+    Mb10,
+    Mb100,
+    Mb700,
+    Gb2,
+    Gb4,
+    Custom,
+}
+
+impl SplitPreset {
+    fn label(self, lang: Language) -> String {
+        match self {
+            Self::None => i18n::tr(lang, "Single file").to_owned(),
+            Self::Mb10 => "10 MB".to_owned(),
+            Self::Mb100 => "100 MB".to_owned(),
+            Self::Mb700 => "700 MB (CD)".to_owned(),
+            Self::Gb2 => "2 GB".to_owned(),
+            Self::Gb4 => "4 GB (FAT32)".to_owned(),
+            Self::Custom => i18n::tr(lang, "Custom").to_owned(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -179,6 +343,16 @@ enum LaunchMode {
     },
     QuickCreate {
         output: PathBuf,
+        inputs: Vec<PathBuf>,
+        /// Deletes the source files after the new archive is written.
+        delete_source: bool,
+        volume_size: Option<u64>,
+    },
+    QuickTest {
+        archive: PathBuf,
+    },
+    /// Opens the main window with the create dialog already filled in.
+    AddToArchive {
         inputs: Vec<PathBuf>,
     },
 }
@@ -209,21 +383,118 @@ fn parse_launch_mode() -> LaunchMode {
             return LaunchMode::QuickExtract { archive: p, target };
         }
     }
-    if args[0].eq_ignore_ascii_case(std::ffi::OsStr::new("create")) && args.len() >= 3 {
-        let output = PathBuf::from(&args[1]);
-        let inputs = args[2..].iter().map(PathBuf::from).collect();
-        return LaunchMode::QuickCreate { output, inputs };
+    if args[0].eq_ignore_ascii_case(std::ffi::OsStr::new("create")) {
+        let mut delete_source = false;
+        let mut volume_size = None;
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let mut idx = 1usize;
+        while idx < args.len() {
+            let a = &args[idx];
+            let lossy = a.to_string_lossy();
+            if a == "--delete" {
+                delete_source = true;
+            } else if (a == "--split" || a == "-v") && idx + 1 < args.len() {
+                idx += 1;
+                volume_size = rustyrar_core::parse_volume_size(&args[idx].to_string_lossy()).ok();
+            } else if let Some(val) = lossy.strip_prefix("--split=") {
+                volume_size = rustyrar_core::parse_volume_size(val).ok();
+            } else if !a.as_encoded_bytes().starts_with(b"-") {
+                paths.push(PathBuf::from(a));
+            }
+            idx += 1;
+        }
+        if paths.len() >= 2 {
+            let mut paths = merge_split_paths(paths);
+            let output = paths.remove(0);
+            return LaunchMode::QuickCreate {
+                output,
+                inputs: paths,
+                delete_source,
+                volume_size,
+            };
+        }
     }
-    let p = PathBuf::from(&args[0]);
-    if p.exists() {
-        LaunchMode::Normal(Some(p))
-    } else {
-        LaunchMode::Normal(None)
+    if args[0].eq_ignore_ascii_case(std::ffi::OsStr::new("test")) {
+        let archive = args[1..]
+            .iter()
+            .find(|a| !a.as_encoded_bytes().starts_with(b"--"))
+            .map(PathBuf::from);
+        if let Some(p) = archive {
+            return LaunchMode::QuickTest { archive: p };
+        }
     }
+    if args[0].eq_ignore_ascii_case(std::ffi::OsStr::new("add")) {
+        let inputs: Vec<PathBuf> = merge_split_paths(
+            args[1..]
+                .iter()
+                .filter(|a| !a.as_encoded_bytes().starts_with(b"--"))
+                .map(PathBuf::from)
+                .collect(),
+        );
+        if !inputs.is_empty() {
+            return LaunchMode::AddToArchive { inputs };
+        }
+    }
+    LaunchMode::Normal(first_existing_path(&args))
 }
 
+/// Returns the first argument that names an existing path, and skips flags
+/// that macOS Finder adds when it starts the app (`-psn_0_1234`, `-Apple...`).
+fn first_existing_path(args: &[std::ffi::OsString]) -> Option<PathBuf> {
+    for a in args {
+        if is_launch_flag(a) {
+            continue;
+        }
+        let p = PathBuf::from(a);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// True for the arguments that macOS adds when Finder starts the app.
+fn is_launch_flag(arg: &std::ffi::OsStr) -> bool {
+    let s = arg.to_string_lossy();
+    s.starts_with("-psn_") || s.starts_with("-Apple") || s.starts_with("--")
+}
+
+/// Explorer sends the selected paths after `%*`. Some Windows builds send one path
+/// that contains a space as several pieces. Join consecutive pieces back into one
+/// path when that joined path is the one that exists on disk.
+fn merge_split_paths(raw: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        // Grow the candidate while it does not yet name an existing path.
+        let mut candidate = raw[i].clone();
+        let mut j = i;
+        while !candidate.exists() && j + 1 < raw.len() {
+            j += 1;
+            candidate = PathBuf::from(format!(
+                "{} {}",
+                candidate.to_string_lossy(),
+                raw[j].to_string_lossy()
+            ));
+        }
+        if j > i && candidate.exists() {
+            out.push(candidate);
+            i = j + 1;
+        } else {
+            out.push(raw[i].clone());
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Result of "compress and delete" when the job was cancelled at the end.
+const SOURCE_KEPT: &str = "Archive created. The original files were not deleted.";
+const DELETE_FAILED: &str = "Archive created, but the source was not deleted";
+
 enum OpResult {
-    Extract(Result<OperationSummary, String>),
+    /// The number counts the files without the Mark of the Web, also after an error.
+    Extract(Result<OperationSummary, String>, u64),
     Create(Result<OperationSummary, String>),
     Test(Result<TestSummary, String>),
     #[cfg(windows)]
@@ -233,6 +504,10 @@ enum OpResult {
 struct SharedState {
     busy: bool,
     status: String,
+    /// Name shown on the progress window for the archive being processed.
+    archive_name: String,
+    /// Destination shown on the progress window (extract target / output folder).
+    target_name: String,
     current_file: String,
     progress_pct: f32,
     files_done: u64,
@@ -242,9 +517,34 @@ struct SharedState {
     speed_mb_s: f64,
     eta_ms: Option<u64>,
     elapsed_ms: u64,
+    /// Files ready for a Windows drag-out, set by the background extraction.
+    #[cfg(windows)]
+    drag_out_files: Option<Vec<PathBuf>>,
+    /// Why the default program did not start.
+    open_error: Option<String>,
     result: Option<OpResult>,
     done: bool,
     had_error: bool,
+    /// The status has a warning, so a quick window shows all of it and does not close by itself.
+    has_warning: bool,
+}
+
+/// What happens with files that were unpacked into a scratch folder.
+enum TempOp {
+    /// Open this file.
+    Open(PathBuf),
+    /// Hand the files over to the window they were dropped on.
+    #[cfg(target_os = "linux")]
+    Drag,
+}
+
+/// Files that are being dragged out of the window.
+#[cfg(target_os = "linux")]
+struct DragOut {
+    phase: dnd::SharedPhase,
+    archive: PathBuf,
+    dir: PathBuf,
+    entries: Vec<String>,
 }
 
 /// What to run again once the user has typed the password.
@@ -258,6 +558,9 @@ enum PasswordRetry {
         overwrite: bool,
     },
     Test(PathBuf),
+    Preview {
+        archive: PathBuf,
+    },
 }
 
 struct PasswordPrompt {
@@ -266,6 +569,74 @@ struct PasswordPrompt {
     input: String,
     visible: bool,
     focused: bool,
+}
+
+/// Free space on the disk is too small for this extract, so the app asks first.
+#[derive(Clone)]
+struct SpacePrompt {
+    needed: u64,
+    free: u64,
+    dir: PathBuf,
+    archive: PathBuf,
+    target: ExtractTarget,
+    entries: Vec<String>,
+    overwrite: bool,
+}
+
+/// The extract is larger than 10 GB, so the app asks first.
+#[derive(Clone)]
+struct LargeExtractPrompt {
+    needed: u64,
+    archive: PathBuf,
+    target: ExtractTarget,
+    entries: Vec<String>,
+    overwrite: bool,
+}
+
+/// The archive looks like a zip bomb (high compression ratio), so the app asks first.
+#[derive(Clone)]
+struct ZipBombPrompt {
+    ratio: u64,
+    archive: PathBuf,
+    target: ExtractTarget,
+    entries: Vec<String>,
+    overwrite: bool,
+}
+
+/// Files at the destination already exist, so the app asks before it replaces them.
+#[derive(Clone)]
+struct OverwritePrompt {
+    conflicts: usize,
+    sample: Vec<String>,
+    archive: PathBuf,
+    target: ExtractTarget,
+    entries: Vec<String>,
+}
+
+/// Free bytes on the disk that holds `dir`. `None` when the size is not known.
+fn free_space(dir: &std::path::Path) -> Option<u64> {
+    let mut path = dir.to_path_buf();
+    while !path.exists() {
+        if !path.pop() {
+            break;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let mut free = 0u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        return (ok != 0).then_some(free);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// `Some(true)` for a wrong password, `Some(false)` for a missing one, `None` for other errors.
@@ -281,29 +652,70 @@ fn password_issue(err: &str) -> Option<bool> {
 
 struct RustyRarApp {
     theme: ThemeMode,
+    /// Theme in use now, after `ThemeMode::System` is resolved.
+    dark: bool,
+    /// What the current style was built for: dark or light, and the system theme.
+    applied_theme: Option<(bool, Option<egui::Theme>)>,
+    backdrop: mica::Backdrop,
+    show_details: bool,
+    quick_title: String,
     language: Language,
     mode: LaunchMode,
     logo_tex: Option<egui::TextureHandle>,
 
     // Open archive state
     listing: Option<ArchiveListing>,
+    /// Entries whose names have hidden direction marks, so they can show a false file type.
+    disguised_names: usize,
+    /// Chosen encoding for the unmarked file names of `listing`.
+    name_encoding: NameEncoding,
+    /// Encoding of the archive that is being read. It belongs to `listing` only after a success.
+    open_encoding: NameEncoding,
     current_dir: String,
     archive_password: String,
     last_op: Option<PasswordRetry>,
     password_prompt: Option<PasswordPrompt>,
     filter: String,
+    /// Full archive paths of the rows the user selected.
+    selected: std::collections::BTreeSet<String>,
+    /// Row where a Shift+click range starts.
+    select_anchor: Option<String>,
+    // Drag (swipe) selection over the file list.
+    drag_start: Option<egui::Pos2>,
+    drag_base: std::collections::BTreeSet<String>,
     last_error: Option<String>,
     toast: Option<String>,
 
+    // Preview state
+    preview_path: Option<String>,
+    preview_loading: bool,
+    preview_result: Option<Result<PreviewContent, String>>,
+    preview_rx: Option<std::sync::mpsc::Receiver<Result<PreviewContent, String>>>,
+    preview_texture: Option<egui::TextureHandle>,
+
     // Create archive modal
     show_create: bool,
+    create_output: String,
+    create_delete_source: bool,
+    create_overwrite: bool,
     create_inputs: Vec<PathBuf>,
     create_format: ArchiveFormat,
     create_level: CompressionLevel,
     create_password: String,
+    create_show_password: bool,
+    create_split_preset: SplitPreset,
+    create_split_custom: String,
+
+    // Extract dialog modal
+    show_extract: bool,
+    extract_archive: Option<PathBuf>,
+    extract_dest: String,
+    extract_overwrite: bool,
+    extract_new_folder: bool,
 
     // Settings modal
     show_settings: bool,
+    settings_error: Option<String>,
     rar_exe_path: String,
     #[cfg(windows)]
     ctx_menu_enabled: bool,
@@ -321,12 +733,35 @@ struct RustyRarApp {
     shared: Arc<Mutex<SharedState>>,
     /// Set when a quick window shows a success, so it can close by itself.
     quick_close_at: Option<std::time::Instant>,
+    /// `Some(0)` closes at once, `None` keeps the window open.
+    quick_close_delay_secs: Option<u64>,
+    /// True while the drag-out extraction runs and its progress window shows.
+    drag_out_active: bool,
+    /// Reads an archive in a background thread, so the window keeps drawing.
+    open_rx: Option<std::sync::mpsc::Receiver<Result<ArchiveListing, String>>>,
+    open_path: Option<PathBuf>,
+    /// True when the archive came from a drop and must extract when its list is ready.
+    open_then_extract: bool,
+    /// A dropped archive still has to extract after the password is typed.
+    pending_extract: bool,
+    /// Shown before an extract that needs more free space than the disk has.
+    space_prompt: Option<SpacePrompt>,
+    /// Shown before an extract larger than 10 GB, for safety.
+    large_extract_prompt: Option<LargeExtractPrompt>,
+    zip_bomb_prompt: Option<ZipBombPrompt>,
+    /// Shown before an extract that would replace files that already exist.
+    overwrite_prompt: Option<OverwritePrompt>,
+    /// Set while files are unpacked into a scratch folder.
+    temp_op: Option<TempOp>,
+    #[cfg(target_os = "linux")]
+    drag_out: Option<DragOut>,
+    #[cfg(target_os = "linux")]
+    x11_window: Option<u32>,
 }
 
 impl RustyRarApp {
     fn new(cc: &eframe::CreationContext<'_>, mode: LaunchMode) -> Self {
-        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-        setup_fonts(&cc.egui_ctx);
+        setup_fonts(&cc.egui_ctx, Self::load_language());
         let logo_tex = {
             let bytes = include_bytes!("../../../desktop/src-tauri/icons/128x128.png");
             image::load_from_memory(bytes).ok().map(|img| {
@@ -345,23 +780,53 @@ impl RustyRarApp {
             .unwrap_or_default();
         let mut app = Self {
             theme: Self::load_theme(),
+            dark: true,
+            applied_theme: None,
+            backdrop: mica::Backdrop::new(cc, true),
+            show_details: false,
+            quick_title: String::new(),
             language: Self::load_language(),
             mode: mode.clone(),
             logo_tex,
             listing: None,
+            disguised_names: 0,
+            name_encoding: NameEncoding::Auto,
+            open_encoding: NameEncoding::Auto,
             current_dir: String::new(),
             archive_password: String::new(),
             last_op: None,
             password_prompt: None,
             filter: String::new(),
+            selected: std::collections::BTreeSet::new(),
+            select_anchor: None,
+            drag_start: None,
+            drag_base: Default::default(),
             last_error: None,
             toast: None,
+            preview_path: None,
+            preview_loading: false,
+            preview_result: None,
+            preview_rx: None,
+            preview_texture: None,
             show_create: false,
+            create_output: String::new(),
+            create_delete_source: false,
+            create_overwrite: true,
             create_inputs: Vec::new(),
             create_format: ArchiveFormat::Zip,
             create_level: CompressionLevel::Normal,
             create_password: String::new(),
+            create_show_password: false,
+            create_split_preset: SplitPreset::None,
+            create_split_custom: String::new(),
+            show_extract: false,
+            extract_archive: None,
+            extract_dest: String::new(),
+            extract_overwrite: true,
+            extract_new_folder: false,
+
             show_settings: false,
+            settings_error: None,
             rar_exe_path: saved_rar,
             #[cfg(windows)]
             ctx_menu_enabled,
@@ -377,6 +842,8 @@ impl RustyRarApp {
             shared: Arc::new(Mutex::new(SharedState {
                 busy: false,
                 status: String::new(),
+                archive_name: String::new(),
+                target_name: String::new(),
                 current_file: String::new(),
                 progress_pct: 0.0,
                 files_done: 0,
@@ -386,11 +853,30 @@ impl RustyRarApp {
                 speed_mb_s: 0.0,
                 eta_ms: None,
                 elapsed_ms: 0,
+                #[cfg(windows)]
+                drag_out_files: None,
+                open_error: None,
                 result: None,
                 done: false,
                 had_error: false,
+                has_warning: false,
             })),
             quick_close_at: None,
+            quick_close_delay_secs: Self::load_quick_close_delay(),
+            drag_out_active: false,
+            open_rx: None,
+            open_path: None,
+            open_then_extract: false,
+            pending_extract: false,
+            space_prompt: None,
+            large_extract_prompt: None,
+            zip_bomb_prompt: None,
+            overwrite_prompt: None,
+            temp_op: None,
+            #[cfg(target_os = "linux")]
+            drag_out: None,
+            #[cfg(target_os = "linux")]
+            x11_window: x11_window(cc),
         };
 
         match mode {
@@ -398,8 +884,31 @@ impl RustyRarApp {
             LaunchMode::QuickExtract { archive, target } => {
                 app.start_extract(archive, target, Vec::new(), true);
             }
-            LaunchMode::QuickCreate { output, inputs } => {
-                app.start_create_direct(inputs, output, ArchiveFormat::Zip, CompressionLevel::Normal, None);
+            LaunchMode::QuickCreate {
+                output,
+                inputs,
+                delete_source,
+                volume_size,
+            } => {
+                // The output extension decides the format, so "file.7z" makes a 7z archive.
+                let format = rustyrar_core::detect_by_extension(&output)
+                    .unwrap_or(ArchiveFormat::Zip);
+                app.start_create_direct(
+                    inputs,
+                    output,
+                    format,
+                    CompressionLevel::Normal,
+                    None,
+                    volume_size,
+                    delete_source,
+                );
+            }
+            LaunchMode::QuickTest { archive } => {
+                app.start_test(archive);
+            }
+            LaunchMode::AddToArchive { inputs } => {
+                app.create_inputs = inputs;
+                app.show_create = true;
             }
             LaunchMode::Normal(None) => {
                 // Silent background update check on startup
@@ -410,29 +919,172 @@ impl RustyRarApp {
         app
     }
 
-    fn apply_theme(&self, ctx: &egui::Context) {
-        let mut visuals = match self.theme {
-            ThemeMode::Dark => egui::Visuals::dark(),
-            ThemeMode::Light => egui::Visuals::light(),
+    fn palette(&self) -> Palette {
+        mica::palette(self.dark)
+    }
+
+    fn apply_theme(&mut self, ctx: &egui::Context) {
+        let system = ctx.system_theme();
+        let dark = match self.theme {
+            ThemeMode::System => system != Some(egui::Theme::Light),
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
         };
-        if self.theme == ThemeMode::Dark {
-            visuals.panel_fill = Color32::from_rgb(18, 18, 22);
-            visuals.window_fill = Color32::from_rgb(24, 24, 29);
-            visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(26, 27, 32);
-            visuals.widgets.inactive.bg_fill = Color32::from_rgb(36, 37, 44);
-            visuals.widgets.hovered.bg_fill = Color32::from_rgb(48, 50, 58);
-            visuals.widgets.active.bg_fill = ACCENT;
+        if self.applied_theme == Some((dark, system)) {
+            return;
         }
-        visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(234, 113, 40, 80);
-        visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
-        ctx.set_visuals(visuals);
+        self.applied_theme = Some((dark, system));
+        self.dark = dark;
+        self.backdrop.set_dark(dark);
+        // Otherwise egui changes to its own style when the system theme changes.
+        ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
+        let p = self.palette();
+
+        let mut style = (*ctx.style()).clone();
+        let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+        // With Mica the window is transparent and Windows paints the background.
+        v.panel_fill = if self.backdrop.active { Color32::TRANSPARENT } else { p.base };
+        v.window_fill = p.popup;
+        v.window_rounding = Rounding::same(9.0);
+        v.menu_rounding = Rounding::same(8.0);
+        v.window_stroke = Stroke::new(1.0_f32, p.line);
+        v.extreme_bg_color = p.field;
+        v.hyperlink_color = p.icon;
+        v.selection.bg_fill = p.selected;
+        v.selection.stroke = Stroke::new(1.0_f32, p.text);
+        v.widgets.noninteractive.fg_stroke.color = p.text;
+        v.widgets.noninteractive.bg_stroke.color = p.line;
+        for (w, fill) in [
+            (&mut v.widgets.inactive, p.button),
+            (&mut v.widgets.hovered, p.hover),
+            (&mut v.widgets.active, p.hover),
+            (&mut v.widgets.open, p.button),
+        ] {
+            w.bg_fill = fill;
+            w.weak_bg_fill = fill;
+            w.bg_stroke = Stroke::new(1.0_f32, p.line);
+            w.fg_stroke.color = p.text;
+            w.rounding = Rounding::same(6.0);
+            w.expansion = 0.0;
+        }
+        style.visuals = v;
+        style.text_styles.insert(egui::TextStyle::Small, FontId::proportional(12.0));
+        style.spacing.button_padding = vec2(12.0, 6.0);
+        style.spacing.interact_size.y = 30.0;
+        style.spacing.item_spacing = vec2(8.0, 6.0);
+        style.spacing.window_margin = Margin::same(16.0);
+        ctx.set_style(style);
     }
 
     fn open_archive(&mut self, path: PathBuf) {
+        self.open_archive_with(path, false);
+    }
+
+    /// Reads the archive in a background thread, so the window stays responsive.
+    /// With `then_extract` the app extracts the archive to its own folder as soon as
+    /// the file list is ready. A dropped archive uses this path.
+    fn open_archive_with(&mut self, path: PathBuf, then_extract: bool) {
         // A password typed for one archive must not be reused for the next one.
         self.archive_password.clear();
         self.password_prompt = None;
-        self.open_with_current_password(path);
+        self.read_archive(path, then_extract, NameEncoding::Auto);
+    }
+
+    /// Reads the file list with the password in use and the given name encoding.
+    fn read_archive(&mut self, path: PathBuf, then_extract: bool, encoding: NameEncoding) {
+        self.open_encoding = encoding;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.open_rx = Some(rx);
+        self.open_path = Some(path.clone());
+        self.open_then_extract = then_extract;
+        self.pending_extract = false;
+        {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let mut s = self.shared.lock().unwrap();
+            s.busy = true;
+            s.done = false;
+            s.had_error = false;
+            s.progress_pct = 0.0;
+            s.files_done = 0;
+            s.files_total = 0;
+            s.bytes_done = 0;
+            s.bytes_total = 0;
+            s.speed_mb_s = 0.0;
+            s.eta_ms = None;
+            s.elapsed_ms = 0;
+            s.current_file.clear();
+            s.archive_name = name.clone();
+            s.target_name.clear();
+            s.status = i18n::trf(self.language, "Reading {}...", &[&name]);
+        }
+        let password = (!self.archive_password.is_empty()).then(|| self.archive_password.clone());
+        thread::spawn(move || {
+            let res = list_archive_with(&path, password.as_deref(), encoding).map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    /// Takes the result of the background open, then extracts when it came from a drop.
+    fn poll_open(&mut self) {
+        let Some(rx) = &self.open_rx else {
+            return;
+        };
+        let res = match rx.try_recv() {
+            Ok(res) => res,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.open_rx = None;
+                self.open_path = None;
+                self.open_then_extract = false;
+                self.shared.lock().unwrap().busy = false;
+                return;
+            }
+        };
+        self.open_rx = None;
+        let path = self.open_path.take();
+        let then_extract = std::mem::replace(&mut self.open_then_extract, false);
+        self.shared.lock().unwrap().busy = false;
+        match res {
+            Ok(listing) => {
+                if let Some(path) = path.clone() {
+                    self.apply_listing(path, listing);
+                }
+                if then_extract {
+                    if let Some(path) = path {
+                        self.start_extract(path, ExtractTarget::Here, Vec::new(), false);
+                    }
+                }
+            }
+            Err(e) => {
+                // The archive needs a password. Keep the extract for later.
+                self.pending_extract = then_extract;
+                let retry = path.map(PasswordRetry::Open);
+                self.handle_op_error(e, retry);
+            }
+        }
+    }
+
+    /// Shows a file list that came from the disk.
+    fn apply_listing(&mut self, path: PathBuf, listing: ArchiveListing) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        self.toast = Some(i18n::trf(
+            self.language,
+            "Opened {} ({} files)",
+            &[&name, &listing.entry_count.to_string()],
+        ));
+        self.disguised_names = listing
+            .entries
+            .iter()
+            .filter(|e| rustyrar_core::has_hidden_direction(&e.path))
+            .count();
+        self.listing = Some(listing);
+        self.name_encoding = self.open_encoding;
+        self.current_dir.clear();
+        // A filter typed for an earlier archive must not flatten the new one.
+        self.filter.clear();
+        self.selected.clear();
+        self.select_anchor = None;
+        self.last_error = None;
     }
 
     /// Shows the error, or asks for the password if that is what went wrong.
@@ -466,70 +1118,103 @@ impl RustyRarApp {
                 overwrite,
             } => self.start_extract(archive, target, entries, overwrite),
             PasswordRetry::Test(path) => self.start_test(path),
+            PasswordRetry::Preview { archive: _ } => {
+                // Re-run the preview with the typed password.
+                self.preview_path = None;
+                self.preview_result = None;
+                self.preview_texture = None;
+                self.preview_loading = false;
+            }
         }
     }
 
-    /// Returns `Some(true)` when the password is accepted and `Some(false)` when cancelled.
-    fn password_form(ui: &mut egui::Ui, lang: Language, prompt: &mut PasswordPrompt) -> Option<bool> {
+    /// Tries the typed password. An empty one only moves the focus back to the field.
+    fn accept_password(&mut self) {
+        match &mut self.password_prompt {
+            Some(prompt) if prompt.input.is_empty() => prompt.focused = false,
+            _ => self.submit_password(),
+        }
+    }
+
+    /// Password field and its messages. Returns `true` when Enter was pressed.
+    fn password_fields(ui: &mut egui::Ui, p: &Palette, lang: Language, prompt: &mut PasswordPrompt) -> bool {
         let (PasswordRetry::Open(path)
         | PasswordRetry::Test(path)
-        | PasswordRetry::Extract { archive: path, .. }) = &prompt.retry;
+        | PasswordRetry::Extract { archive: path, .. }
+        | PasswordRetry::Preview { archive: path }) = &prompt.retry;
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        ui.label(i18n::trf(lang, "Enter the password for {}", &[&name]));
-        if prompt.wrong {
-            ui.label(
-                RichText::new(i18n::tr(lang, "Incorrect password. Try again."))
-                    .color(Color32::from_rgb(248, 113, 113)),
-            );
-        }
-        ui.add_space(6.0);
-        let field = ui.add(
-            egui::TextEdit::singleline(&mut prompt.input)
-                .password(!prompt.visible)
-                .desired_width(320.0),
-        );
+        let ask = i18n::trf(lang, "Enter the password for {}", &[&name]);
+        ui.add(egui::Label::new(RichText::new(ask).size(13.0)).truncate());
+        let width = ui.available_width();
+        let secret = Some((&mut prompt.visible, i18n::tr(lang, "Show password")));
+        let field = mica::text_field(ui, p, &mut prompt.input, "", width, secret);
         if !prompt.focused {
             field.request_focus();
             prompt.focused = true;
         }
-        let mut submit = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        ui.checkbox(&mut prompt.visible, i18n::tr(lang, "Show password"));
-        ui.add_space(6.0);
-        let mut cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
-        ui.horizontal(|ui| {
-            let ok = egui::Button::new(RichText::new(i18n::tr(lang, "OK")).color(Color32::WHITE))
-                .fill(ACCENT);
-            submit |= ui.add(ok).clicked();
-            cancel |= ui.button(i18n::tr(lang, "Cancel")).clicked();
-        });
-        if cancel {
-            return Some(false);
+        if prompt.wrong {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                mica::icon(ui.painter(), r.center(), 14.0, Icon::Warn, p.error);
+                let wrong = i18n::tr(lang, "Incorrect password. Try again.");
+                ui.label(RichText::new(wrong).size(13.0).color(p.error));
+            });
         }
-        if submit && prompt.input.is_empty() {
-            prompt.focused = false;
-            return None;
-        }
-        submit.then_some(true)
+        field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
     }
 
     fn open_with_current_password(&mut self, path: PathBuf) {
         let pw = (!self.archive_password.is_empty()).then_some(self.archive_password.as_str());
-        match list_archive(&path, pw) {
+        match list_archive_with(&path, pw, self.open_encoding) {
             Ok(listing) => {
-                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                self.toast = Some(i18n::trf(
-                    self.language,
-                    "Opened {} ({} files)",
-                    &[&name, &listing.entry_count.to_string()],
-                ));
-                self.listing = Some(listing);
-                self.current_dir.clear();
-                self.last_error = None;
+                self.apply_listing(path.clone(), listing);
+                if std::mem::replace(&mut self.pending_extract, false) {
+                    self.start_extract(path, ExtractTarget::Here, Vec::new(), false);
+                }
             }
             Err(e) => {
                 self.handle_op_error(e.to_string(), Some(PasswordRetry::Open(path)));
             }
         }
+    }
+
+    /// The chosen name encoding belongs to the open archive. Finder can extract another one.
+    fn encoding_for(&self, archive: &std::path::Path) -> NameEncoding {
+        match &self.listing {
+            Some(l) if l.archive_path == archive => self.name_encoding,
+            _ => NameEncoding::Auto,
+        }
+    }
+
+    /// Returns the compression ratio if the archive looks like a zip bomb.
+    fn zip_bomb_ratio(&self, archive: &std::path::Path) -> Option<u64> {
+        let pw = if self.archive_password.is_empty() {
+            None
+        } else {
+            Some(self.archive_password.as_str())
+        };
+        let listing = if let Some(l) = self.listing.as_ref().filter(|l| l.archive_path == archive) {
+            l.clone()
+        } else {
+            rustyrar_core::list_archive(archive, pw).ok()?
+        };
+        rustyrar_core::zip_bomb_ratio(&listing)
+    }
+
+    /// Bytes on the disk that this extract needs. It uses the rows of the open archive.
+    fn needed_space(&self, archive: &std::path::Path, selected: &[String]) -> Option<u64> {
+        let l = self.listing.as_ref().filter(|l| l.archive_path == archive)?;
+        let mut sum = 0u64;
+        for entry in &l.entries {
+            if entry.is_dir {
+                continue;
+            }
+            if !in_selection(&entry.path, selected) {
+                continue;
+            }
+            sum = sum.saturating_add(entry.size);
+        }
+        Some(sum)
     }
 
     fn make_tracker(op: &str, shared: Arc<Mutex<SharedState>>) -> ProgressTracker {
@@ -548,7 +1233,142 @@ impl RustyRarApp {
         })
     }
 
+    /// Full paths of the selected rows. An empty list means "the whole archive".
+    fn selection_for_extract(&self) -> Vec<String> {
+        self.selected.iter().cloned().collect()
+    }
+
+    /// Starts an extract, but asks first when the disk has too little free space.
     fn start_extract(
+        &mut self,
+        archive_path: PathBuf,
+        target: ExtractTarget,
+        selected_entries: Vec<String>,
+        overwrite: bool,
+    ) {
+        self.start_extract_inner(archive_path, target, selected_entries, overwrite, true);
+    }
+
+    /// Same as `start_extract`, but the large-extract confirmation is skipped when
+    /// `check_large` is false (used after the user already confirmed it).
+    fn start_extract_inner(
+        &mut self,
+        archive_path: PathBuf,
+        target: ExtractTarget,
+        selected_entries: Vec<String>,
+        overwrite: bool,
+        check_large: bool,
+    ) {
+        const LARGE_THRESHOLD: u64 = 10 * 1024 * 1024 * 1024;
+        let needed = self.needed_space(&archive_path, &selected_entries).unwrap_or(0);
+        if check_large && needed > LARGE_THRESHOLD {
+            self.large_extract_prompt = Some(LargeExtractPrompt {
+                needed,
+                archive: archive_path.clone(),
+                target: target.clone(),
+                entries: selected_entries.clone(),
+                overwrite,
+            });
+            return;
+        }
+        // Zip bomb check: high compression ratio with large uncompressed size.
+        if check_large {
+            if let Some(ratio) = self.zip_bomb_ratio(&archive_path) {
+                self.zip_bomb_prompt = Some(ZipBombPrompt {
+                    ratio,
+                    archive: archive_path.clone(),
+                    target: target.clone(),
+                    entries: selected_entries.clone(),
+                    overwrite,
+                });
+                return;
+            }
+        }
+        let dir = rustyrar_core::resolve_extract_destination(&archive_path, &target);
+        if let (Some(needed), Some(free)) = (
+            self.needed_space(&archive_path, &selected_entries),
+            free_space(&dir),
+        ) {
+            if needed > free {
+                self.space_prompt = Some(SpacePrompt {
+                    needed,
+                    free,
+                    dir,
+                    archive: archive_path,
+                    target,
+                    entries: selected_entries,
+                    overwrite,
+                });
+                return;
+            }
+        }
+        self.begin_extract_or_ask(archive_path, target, selected_entries, overwrite);
+    }
+
+    /// True when the running window can show the overwrite dialog.
+    fn has_main_window(&self) -> bool {
+        matches!(self.mode, LaunchMode::Normal(_) | LaunchMode::AddToArchive { .. })
+    }
+
+    /// Number of selected files that already exist in the destination, with a few names.
+    fn conflict_summary(
+        &self,
+        archive: &std::path::Path,
+        target: &ExtractTarget,
+        selected: &[String],
+    ) -> Option<(usize, Vec<String>)> {
+        let listing = self
+            .listing
+            .as_ref()
+            .filter(|l| l.archive_path == archive)?;
+        let dir = rustyrar_core::resolve_extract_destination(archive, target);
+        let mut conflicts = 0usize;
+        let mut sample = Vec::new();
+        for entry in &listing.entries {
+            if entry.is_dir {
+                continue;
+            }
+            if !in_selection(&entry.path, selected) {
+                continue;
+            }
+            let rel = entry.path.replace('/', std::path::MAIN_SEPARATOR_STR);
+            if dir.join(rel).exists() {
+                conflicts += 1;
+                if sample.len() < 5 {
+                    sample.push(entry.path.clone());
+                }
+            }
+        }
+        (conflicts > 0).then_some((conflicts, sample))
+    }
+
+    /// Asks before an extract replaces existing files. Other windows extract right away.
+    fn begin_extract_or_ask(
+        &mut self,
+        archive_path: PathBuf,
+        target: ExtractTarget,
+        selected_entries: Vec<String>,
+        overwrite: bool,
+    ) {
+        if self.has_main_window() {
+            if let Some((conflicts, sample)) =
+                self.conflict_summary(&archive_path, &target, &selected_entries)
+            {
+                self.overwrite_prompt = Some(OverwritePrompt {
+                    conflicts,
+                    sample,
+                    archive: archive_path,
+                    target,
+                    entries: selected_entries,
+                });
+                return;
+            }
+        }
+        self.begin_extract(archive_path, target, selected_entries, overwrite);
+    }
+
+    /// Starts the extract without the free space question.
+    fn begin_extract(
         &mut self,
         archive_path: PathBuf,
         target: ExtractTarget,
@@ -566,6 +1386,7 @@ impl RustyRarApp {
         let cancel = self.cancel.clone();
         let shared = self.shared.clone();
         let password = (!self.archive_password.is_empty()).then(|| self.archive_password.clone());
+        let name_encoding = self.encoding_for(&archive_path);
         let lang = self.language;
         {
             let mut s = shared.lock().unwrap();
@@ -582,6 +1403,8 @@ impl RustyRarApp {
             s.elapsed_ms = 0;
             s.current_file.clear();
             let name = archive_path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            s.archive_name = name.clone();
+            s.target_name = rustyrar_core::resolve_extract_destination(&archive_path, &target).display().to_string();
             s.status = i18n::trf(lang, "Extracting {}...", &[&name]);
         }
         thread::spawn(move || {
@@ -592,6 +1415,7 @@ impl RustyRarApp {
                 password,
                 selected_entries,
                 overwrite,
+                name_encoding,
             };
             let res = extract_archive(&opts, 0, &tracker, &cancel).map_err(|e| e.to_string());
             let mut s = shared.lock().unwrap();
@@ -601,7 +1425,12 @@ impl RustyRarApp {
             if res.is_ok() {
                 s.progress_pct = 100.0;
             }
+            let unmarked = tracker.unmarked_files();
+            let warning = unmarked_warning(lang, unmarked);
+            s.has_warning = warning.is_some();
             s.status = match &res {
+                Ok(_) if warning.is_some() => warning.unwrap_or_default(),
+                Err(err) => add_warning(err.clone(), warning),
                 Ok(sum) => i18n::trf(
                     lang,
                     "Extracted {} files ({}) in {}s",
@@ -611,11 +1440,321 @@ impl RustyRarApp {
                         &format!("{:.2}", sum.elapsed_ms as f64 / 1000.0),
                     ],
                 ),
-                Err(err) => err.clone(),
             };
-            s.result = Some(OpResult::Extract(res));
+            s.result = Some(OpResult::Extract(res, unmarked));
         });
     }
+
+    /// Unpacks entries into a scratch folder and remembers what to do with them.
+    fn extract_to_temp(&mut self, archive: PathBuf, dir: PathBuf, entries: Vec<String>, op: TempOp) {
+        self.temp_op = Some(op);
+        self.begin_extract(archive, ExtractTarget::Custom(dir), entries, true);
+    }
+
+    /// Asks for the password when one of the entries needs it. Returns `true` if it asked.
+    fn ask_password_for(&mut self, archive: &std::path::Path, entries: &[String]) -> bool {
+        let locked = self.archive_password.is_empty()
+            && self.listing.as_ref().is_some_and(|l| {
+                l.entries.iter().any(|e| e.encrypted && in_selection(&e.path, entries))
+            });
+        if locked {
+            let retry = PasswordRetry::Preview { archive: archive.to_path_buf() };
+            self.handle_op_error(RustyRarError::PasswordRequired.to_string(), Some(retry));
+        }
+        locked
+    }
+
+    /// Opens the selected file with its default program, from a scratch folder.
+    fn open_entry(&mut self, archive: PathBuf) {
+        let Some(entry) = self.selected.iter().next().cloned() else {
+            return;
+        };
+        if self.ask_password_for(&archive, std::slice::from_ref(&entry)) {
+            return;
+        }
+        let prepared = tempfiles::create("open").map_err(|e| e.to_string()).and_then(|dir| {
+            let file = rustyrar_core::sanitize_extract_path(&dir, &entry).map_err(|e| e.to_string())?;
+            Ok((dir, file))
+        });
+        match prepared {
+            Ok((dir, file)) => self.extract_to_temp(archive, dir, vec![entry], TempOp::Open(file)),
+            Err(e) => self.last_error = Some(e),
+        }
+    }
+
+    /// The files of `temp_op` are on the disk now.
+    fn finish_temp_op(&mut self) {
+        match self.temp_op.take() {
+            Some(TempOp::Open(file)) => {
+                let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                // Links are not followed: an archive must not open other files of the user.
+                let Some(meta) = std::fs::symlink_metadata(&file).ok().filter(|m| m.is_file()) else {
+                    self.last_error = Some(format!("Could not unpack {name}"));
+                    return;
+                };
+                self.toast = Some(format!("Opening {name} (read-only copy)"));
+                self.last_error = None;
+                // Read-only, because changes to this copy would not go back into the archive.
+                let mut perms = meta.permissions();
+                #[cfg(unix)]
+                std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o400);
+                #[cfg(not(unix))]
+                perms.set_readonly(true);
+                let _ = std::fs::set_permissions(&file, perms);
+                // An archive inside the archive opens in another window of this app.
+                if rustyrar_core::detect_by_extension(&file).is_ok() {
+                    if let Ok(mut child) = std::env::current_exe()
+                        .and_then(|exe| std::process::Command::new(exe).arg(&file).spawn())
+                    {
+                        thread::spawn(move || child.wait());
+                        return;
+                    }
+                }
+                let shared = self.shared.clone();
+                thread::spawn(move || {
+                    if let Err(e) = tempfiles::open_with_default_app(&file) {
+                        shared.lock().unwrap().open_error = Some(format!("Could not open {name}: {e}"));
+                    }
+                });
+            }
+            #[cfg(target_os = "linux")]
+            Some(TempOp::Drag) => {
+                self.last_error = None;
+                if let Some(d) = &self.drag_out {
+                    *d.phase.lock().unwrap() = dnd::Phase::FilesReady;
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Unpacking for `temp_op` failed or was cancelled.
+    fn fail_temp_op(&mut self) {
+        match self.temp_op.take() {
+            Some(TempOp::Open(_)) => {
+                // The password dialog must only store the password, not unpack again.
+                self.last_op = self.listing.as_ref().map(|l| PasswordRetry::Preview { archive: l.archive_path.clone() });
+            }
+            #[cfg(target_os = "linux")]
+            Some(TempOp::Drag) => {
+                self.last_op = self.listing.as_ref().map(|l| PasswordRetry::Preview { archive: l.archive_path.clone() });
+                if let Some(d) = &self.drag_out {
+                    *d.phase.lock().unwrap() = dnd::Phase::FilesFailed;
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Starts to drag the selected rows out of the window.
+    #[cfg(target_os = "linux")]
+    fn start_drag_out(&mut self, ctx: &egui::Context, archive: PathBuf) {
+        if self.drag_out.is_some() || self.selected.is_empty() {
+            return;
+        }
+        let Some(window) = self.x11_window else {
+            self.toast = Some("Dragging files out needs an X11 session. Use \"Extract To\" here.".to_owned());
+            return;
+        };
+        // A file inside a selected folder comes with the folder.
+        let all: Vec<String> = self.selected.iter().cloned().collect();
+        let entries: Vec<String> = all
+            .iter()
+            .filter(|e| !all.iter().any(|o| o != *e && in_selection(e, std::slice::from_ref(o))))
+            .cloned()
+            .collect();
+        if self.ask_password_for(&archive, &entries) {
+            return;
+        }
+        if let Some(ratio) = self.zip_bomb_ratio(&archive) {
+            self.last_error = Some(format!("Possible zip bomb ({ratio}:1). Drag aborted."));
+            return;
+        }
+        let prepared = tempfiles::create("drag").map_err(|e| e.to_string()).and_then(|dir| {
+            let uris = entries
+                .iter()
+                .map(|e| rustyrar_core::sanitize_extract_path(&dir, e).map(|p| tempfiles::file_uri(&p)))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            Ok((dir, uris))
+        });
+        match prepared {
+            Ok((dir, uris)) => {
+                let ctx = ctx.clone();
+                let phase = dnd::start(window, uris, move || ctx.request_repaint());
+                self.drag_out_active = true;
+                self.last_error = None;
+                self.drag_out = Some(DragOut { phase, archive, dir, entries });
+            }
+            Err(e) => self.last_error = Some(e),
+        }
+    }
+
+    /// Follows the drag: cursor, unpacking after the drop, and the result.
+    #[cfg(target_os = "linux")]
+    fn poll_drag_out(&mut self, ctx: &egui::Context) {
+        let Some(d) = &self.drag_out else {
+            return;
+        };
+        let phase = *d.phase.lock().unwrap();
+        match phase {
+            dnd::Phase::Dragging(accepted) => {
+                ctx.set_cursor_icon(if accepted { egui::CursorIcon::Copy } else { egui::CursorIcon::NoDrop });
+                self.toast = Some(format!("Drop {} item(s) on a folder to extract them", d.entries.len()));
+            }
+            dnd::Phase::NeedFiles if self.temp_op.is_none() => {
+                let (archive, dir, entries) = (d.archive.clone(), d.dir.clone(), d.entries.clone());
+                self.extract_to_temp(archive, dir, entries, TempOp::Drag);
+            }
+            dnd::Phase::Finished(taken) => {
+                // Without a drop nothing was unpacked. After a drop the target may still copy,
+                // so the folder stays until the next clean-up.
+                let _ = std::fs::remove_dir(&d.dir);
+                let count = d.entries.len();
+                self.drag_out = None;
+                self.drag_out_active = false;
+                self.toast = taken.then(|| format!("Extracted {count} item(s) to the folder you dropped them on"));
+            }
+            _ => {}
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    }
+
+    #[cfg(windows)]
+    fn start_drag_out(&mut self, archive_path: PathBuf) {
+        // One drag at a time: a second request would replace the cancel token.
+        if self.drag_out_active {
+            return;
+        }
+        let entries: Vec<String> = if self.selected.is_empty() {
+            self.listing.as_ref().map(|l| l.entries.iter().filter(|e| !e.is_dir).map(|e| e.path.clone()).collect()).unwrap_or_default()
+        } else {
+            self.selected.iter().cloned().collect()
+        };
+        if entries.is_empty() { return; }
+        let temp_dir = std::env::temp_dir().join("RustyRAR").join("drag").join(std::process::id().to_string());
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::create_dir_all(&temp_dir);
+
+        let disk_paths: Vec<PathBuf> = match entries
+            .iter()
+            .map(|e| rustyrar_core::sanitize_extract_path(&temp_dir, e))
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(paths) => paths,
+            Err(err) => {
+                self.toast = Some(format!("Could not prepare the drag: {err}"));
+                return;
+            }
+        };
+
+        self.cancel = CancelToken::new();
+        self.drag_out_active = true;
+        let cancel = self.cancel.clone();
+        let shared = self.shared.clone();
+        let password = if self.archive_password.is_empty() { None } else { Some(self.archive_password.clone()) };
+        let name_encoding = self.encoding_for(&archive_path);
+        // Zip bomb check.
+        if let Some(ratio) = self.zip_bomb_ratio(&archive_path) {
+            self.drag_out_active = false;
+            let mut s = self.shared.lock().unwrap();
+            s.status = format!("Possible zip bomb ({}:1). Drag aborted.", ratio);
+            s.had_error = true;
+            s.done = true;
+            return;
+        }
+        let lang = self.language;
+        {
+            let mut s = shared.lock().unwrap();
+            s.busy = true;
+            s.done = false;
+            s.had_error = false;
+            s.progress_pct = 0.0;
+            s.files_done = 0;
+            s.files_total = 0;
+            s.bytes_done = 0;
+            s.bytes_total = 0;
+            s.speed_mb_s = 0.0;
+            s.eta_ms = None;
+            s.elapsed_ms = 0;
+            s.current_file.clear();
+            s.status = "Preparing drag...".to_owned();
+            s.drag_out_files = None;
+        }
+        thread::spawn(move || {
+            let tracker = Self::make_tracker("extract", shared.clone());
+            let opts = ExtractOptions {
+                archive_path,
+                target: ExtractTarget::Custom(temp_dir.clone()),
+                password,
+                selected_entries: entries,
+                overwrite: true,
+                name_encoding,
+            };
+            let res = extract_archive(&opts, 0, &tracker, &cancel);
+            let ok = res.is_ok();
+            let err_msg = res.err().map(|e| e.to_string());
+            let mut s = shared.lock().unwrap();
+            s.busy = false;
+            s.done = true;
+            s.had_error = !ok;
+            if ok {
+                s.progress_pct = 100.0;
+                s.status = i18n::tr(lang, "The files are ready.").to_owned();
+                s.drag_out_files = Some(disk_paths);
+            } else if let Some(e) = err_msg {
+                s.status = e;
+            }
+        });
+    }
+
+    /// Starts the shell drag once the files are ready.
+    ///
+    /// This runs on the UI thread, because Windows ends a drag that starts
+    /// without a held mouse button. If the user let go while the files were
+    /// prepared, the files go to the clipboard instead.
+    #[cfg(windows)]
+    fn finish_drag_out(&mut self, ctx: &egui::Context) {
+        if !self.drag_out_active {
+            return;
+        }
+        let (busy, files, status) = {
+            let s = self.shared.lock().unwrap();
+            (s.busy, s.drag_out_files.clone(), s.status.clone())
+        };
+        if busy {
+            ctx.request_repaint();
+            return;
+        }
+        let holding = ctx.input(|i| i.pointer.primary_down());
+        let inside = ctx.input(|i| i.pointer.interact_pos().is_some());
+        // Wait until the pointer leaves the window before starting the drag.
+        // Starting it inside would drop the files back into this app.
+        if holding && inside {
+            ctx.request_repaint();
+            return;
+        }
+        self.drag_out_active = false;
+        let Some(files) = files else {
+            // The extraction failed. Its error is already in the status line.
+            self.toast = Some(status);
+            return;
+        };
+        let result = if holding {
+            drag_out::do_drag(&files)
+        } else {
+            drag_out::copy_files(&files).map(|_| false)
+        };
+        match result {
+            Ok(true) => self.toast = Some("Drag finished. Check the folder you dropped into.".to_owned()),
+            Ok(false) if holding => self.toast = Some("Drag canceled: no drop target.".to_owned()),
+            Ok(false) => {
+                self.toast = Some("Files copied to the clipboard.".to_owned())
+            }
+            Err(err) => self.toast = Some(format!("Could not start the drag: {err}")),
+        }
+    }
+
 
     fn settings_file() -> Option<PathBuf> {
         #[cfg(windows)]
@@ -676,13 +1815,37 @@ impl RustyRarApp {
             .unwrap_or_else(Language::detect)
     }
 
+    /// `null` in the settings file means "never". Without a setting the window closes at once.
+    fn load_quick_close_delay() -> Option<u64> {
+        match Self::load_settings().get("quick_close_after") {
+            Some(v) if v.is_null() => None,
+            Some(v) => Some(v.as_u64().unwrap_or(0)),
+            None => Some(0),
+        }
+    }
+
+    fn save_quick_close_delay(secs: Option<u64>) {
+        Self::save_setting("quick_close_after", serde_json::json!(secs));
+    }
+
     fn save_language(lang: Language) {
         Self::save_setting("language", serde_json::json!(lang.code()));
+    }
+
+    /// Writes the Explorer menu again in the new language, if the menu is on.
+    fn relabel_context_menu(app: &Self) {
+        #[cfg(windows)]
+        if app.ctx_menu_enabled {
+            let rar = app.rar_exe_path.trim();
+            let rar = (!rar.is_empty()).then_some(rar);
+            let _ = context_menu::set_enabled(true, app.language, rar);
+        }
     }
 
     fn load_theme() -> ThemeMode {
         match Self::load_settings().get("theme").and_then(|s| s.as_str()) {
             Some("light") => ThemeMode::Light,
+            Some("system") => ThemeMode::System,
             _ => ThemeMode::Dark,
         }
     }
@@ -691,6 +1854,7 @@ impl RustyRarApp {
         let code = match theme {
             ThemeMode::Dark => "dark",
             ThemeMode::Light => "light",
+            ThemeMode::System => "system",
         };
         Self::save_setting("theme", serde_json::json!(code));
     }
@@ -745,6 +1909,7 @@ impl RustyRarApp {
         output_path: &std::path::Path,
         level: CompressionLevel,
         password: Option<&str>,
+        volume_size: Option<u64>,
     ) -> Result<OperationSummary, String> {
         let started = std::time::Instant::now();
         let m_flag = match level {
@@ -755,6 +1920,9 @@ impl RustyRarApp {
         };
         let mut cmd = std::process::Command::new(rar_exe);
         cmd.args(["a", "-r", "-ep1", "-y", m_flag]);
+        if let Some(vol_bytes) = volume_size {
+            cmd.arg(format!("-v{vol_bytes}b"));
+        }
         if let Some(pw) = password.filter(|s| !s.is_empty()) {
             cmd.arg(format!("-p{pw}"));
         }
@@ -784,16 +1952,47 @@ impl RustyRarApp {
                 detail.lines().last().unwrap_or("unknown error")
             ));
         }
-        let bytes = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+        let resolved_out = if volume_size.is_some() && !output_path.is_file() {
+            let parent = output_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let stem = output_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("archive");
+            [
+                format!("{stem}.part1.rar"),
+                format!("{stem}.part01.rar"),
+                format!("{stem}.part001.rar"),
+                format!("{stem}.part0001.rar"),
+            ]
+            .into_iter()
+            .map(|n| parent.join(n))
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| output_path.to_path_buf())
+        } else {
+            output_path.to_path_buf()
+        };
+        let (final_path, bytes, volume_count) = match rustyrar_core::resolve_volume_set(&resolved_out) {
+            Ok(set) => (set.first_volume, set.total_size, set.volumes.len()),
+            Err(_) => (
+                resolved_out.clone(),
+                std::fs::metadata(&resolved_out).map(|m| m.len()).unwrap_or(0),
+                1,
+            ),
+        };
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let secs = (elapsed_ms as f64 / 1000.0).max(0.001);
         Ok(OperationSummary {
-            output_path: output_path.to_path_buf(),
+            output_path: final_path,
             format: ArchiveFormat::Rar,
             files_processed: inputs.len() as u64,
             bytes_processed: bytes,
             elapsed_ms,
             average_speed_mb_s: (bytes as f64 / (1024.0 * 1024.0)) / secs,
+            volume_count,
+            unmarked_files: 0,
         })
     }
 
@@ -804,7 +2003,10 @@ impl RustyRarApp {
         format: ArchiveFormat,
         level: CompressionLevel,
         password: Option<String>,
+        volume_size: Option<u64>,
+        delete_source: bool,
     ) {
+        let to_delete = delete_source.then(|| inputs.clone());
         self.cancel = CancelToken::new();
         self.quick_close_at = None;
         let cancel = self.cancel.clone();
@@ -827,6 +2029,8 @@ impl RustyRarApp {
             s.elapsed_ms = 0;
             s.current_file.clear();
             let name = output_path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            s.archive_name = name.clone();
+            s.target_name = output_path.parent().map(|p| p.display().to_string()).unwrap_or_default();
             s.status = i18n::trf(lang, "Creating {}...", &[&name]);
         }
         thread::spawn(move || {
@@ -838,6 +2042,7 @@ impl RustyRarApp {
                         &output_path,
                         level,
                         password.as_deref(),
+                        volume_size,
                     ),
                     _ => Err("External Rar.exe not configured. Set its path in Settings.".to_owned()),
                 }
@@ -850,8 +2055,16 @@ impl RustyRarApp {
                     level,
                     password,
                     threads: 0,
+                    volume_size,
                 };
                 create_archive(&opts, &tracker, &cancel).map_err(|e| e.to_string())
+            };
+            // The source goes away only after the archive is complete.
+            let res = match (res, to_delete) {
+                (Ok(sum), Some(paths)) => {
+                    Self::delete_sources(&paths, &cancel, lang).map(|()| sum)
+                }
+                (other, _) => other,
             };
             let mut s = shared.lock().unwrap();
             s.busy = false;
@@ -880,6 +2093,55 @@ impl RustyRarApp {
         });
     }
 
+    /// Removes the source files and folders of a finished "compress and delete" job.
+    /// A job that is cancelled by then keeps them all.
+    fn delete_sources(inputs: &[PathBuf], cancel: &CancelToken, lang: Language) -> Result<(), String> {
+        if cancel.is_cancelled() {
+            return Err(i18n::tr(lang, SOURCE_KEPT).to_owned());
+        }
+        for p in inputs {
+            let res = if p.is_dir() {
+                std::fs::remove_dir_all(p)
+            } else {
+                std::fs::remove_file(p)
+            };
+            if let Err(e) = res {
+                return Err(format!(
+                    "{DELETE_FAILED}: {}: {e}",
+                    p.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Saves a copy of the open ZIP archive with UTF-8 names, then opens the copy.
+    fn start_utf8_copy(&mut self, archive_path: PathBuf, output: PathBuf) {
+        self.cancel = CancelToken::new();
+        let cancel = self.cancel.clone();
+        let shared = self.shared.clone();
+        let encoding = self.name_encoding;
+        {
+            let mut s = shared.lock().unwrap();
+            s.busy = true;
+            s.done = false;
+            s.had_error = false;
+            s.progress_pct = 0.0;
+            s.current_file.clear();
+            s.status = i18n::tr(self.language, "Saving a copy with UTF-8 names...").to_owned();
+        }
+        thread::spawn(move || {
+            let tracker = Self::make_tracker("copy", shared.clone());
+            let res = rustyrar_core::save_with_utf8_names(&archive_path, &output, encoding, true, &tracker, &cancel)
+                .map_err(|e| e.to_string());
+            let mut s = shared.lock().unwrap();
+            s.busy = false;
+            s.done = true;
+            s.had_error = res.is_err();
+            s.result = Some(OpResult::Create(res));
+        });
+    }
+
     fn start_test(&mut self, archive_path: PathBuf) {
         self.last_op = Some(PasswordRetry::Test(archive_path.clone()));
         self.cancel = CancelToken::new();
@@ -887,9 +2149,12 @@ impl RustyRarApp {
         let cancel = self.cancel.clone();
         let shared = self.shared.clone();
         let password = (!self.archive_password.is_empty()).then(|| self.archive_password.clone());
+        let lang = self.language;
         {
             let mut s = shared.lock().unwrap();
             s.busy = true;
+            s.done = false;
+            s.had_error = false;
             s.progress_pct = 0.0;
             s.files_done = 0;
             s.files_total = 0;
@@ -899,7 +2164,10 @@ impl RustyRarApp {
             s.eta_ms = None;
             s.elapsed_ms = 0;
             s.current_file.clear();
-            s.status = i18n::tr(self.language, "Testing archive integrity...").to_owned();
+            let name = archive_path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            s.archive_name = name;
+            s.target_name.clear();
+            s.status = i18n::tr(lang, "Testing archive integrity...").to_owned();
         }
         thread::spawn(move || {
             let tracker = Self::make_tracker("test", shared.clone());
@@ -907,6 +2175,19 @@ impl RustyRarApp {
                 .map_err(|e| e.to_string());
             let mut s = shared.lock().unwrap();
             s.busy = false;
+            s.done = true;
+            s.had_error = res.is_err();
+            if res.is_ok() {
+                s.progress_pct = 100.0;
+            }
+            s.status = match &res {
+                Ok(sum) => i18n::trf(
+                    lang,
+                    "Integrity OK: {} files verified ({})",
+                    &[&sum.files_tested.to_string(), &fmt_bytes(sum.bytes_verified)],
+                ),
+                Err(err) => err.clone(),
+            };
             s.result = Some(OpResult::Test(res));
         });
     }
@@ -930,19 +2211,37 @@ impl RustyRarApp {
     fn poll_shared(&mut self) {
         let taken = {
             let mut s = self.shared.lock().unwrap();
+            if let Some(e) = s.open_error.take() {
+                self.last_error = Some(e);
+            }
             s.result.take()
         };
         if let Some(res) = taken {
+            if matches!(res, OpResult::Extract(Err(_), _)) {
+                self.fail_temp_op();
+            }
             match res {
-                OpResult::Extract(Err(_)) | OpResult::Create(Err(_)) | OpResult::Test(Err(_))
+                OpResult::Extract(Err(_), _) | OpResult::Create(Err(_)) | OpResult::Test(Err(_))
                     if self.cancel.is_cancelled() =>
                 {
-                    let msg = i18n::tr(self.language, "Operation cancelled").to_owned();
+                    // A cancel can arrive when the archive is already complete.
+                    let kept = i18n::tr(self.language, SOURCE_KEPT);
+                    let mut warning = None;
+                    let msg = match res {
+                        OpResult::Create(Err(e)) if e == kept || e.starts_with(DELETE_FAILED) => e,
+                        OpResult::Extract(_, unmarked) => {
+                            warning = unmarked_warning(self.language, unmarked);
+                            add_warning(i18n::tr(self.language, "Operation cancelled").to_owned(), warning.clone())
+                        }
+                        _ => i18n::tr(self.language, "Operation cancelled").to_owned(),
+                    };
                     self.shared.lock().unwrap().status = msg.clone();
+                    // A toast is green, so a warning goes to the error line.
+                    self.last_error = warning.is_some().then(|| msg.clone());
                     self.toast = Some(msg);
-                    self.last_error = None;
                 }
-                OpResult::Extract(Ok(sum)) => {
+                OpResult::Extract(Ok(_), _) if self.temp_op.is_some() => self.finish_temp_op(),
+                OpResult::Extract(Ok(sum), unmarked) => {
                     self.toast = Some(i18n::trf(
                         self.language,
                         "Extracted {} files ({}) in {}s",
@@ -952,9 +2251,18 @@ impl RustyRarApp {
                             &format!("{:.2}", sum.elapsed_ms as f64 / 1000.0),
                         ],
                     ));
-                    self.last_error = None;
+                    self.last_error = unmarked_warning(self.language, unmarked);
                 }
-                OpResult::Extract(Err(e)) | OpResult::Test(Err(e)) => {
+                OpResult::Extract(Err(e), unmarked) => {
+                    let retry = self.last_op.take();
+                    self.handle_op_error(e, retry);
+                    let warning = unmarked_warning(self.language, unmarked);
+                    self.last_error = match self.last_error.take() {
+                        Some(e) => Some(add_warning(e, warning)),
+                        None => warning,
+                    };
+                }
+                OpResult::Test(Err(e)) => {
                     let retry = self.last_op.take();
                     self.handle_op_error(e, retry);
                 }
@@ -970,7 +2278,7 @@ impl RustyRarApp {
                             &fmt_bytes(sum.bytes_processed),
                         ],
                     ));
-                    self.show_create = false;
+                    self.close_create();
                     self.open_archive(sum.output_path);
                 }
                 OpResult::Create(Err(e)) => self.last_error = Some(e),
@@ -997,84 +2305,122 @@ impl RustyRarApp {
         }
     }
 
-    /// Seconds a quick window stays open after a success before it closes.
-    const QUICK_AUTO_CLOSE_SECS: u64 = 0;
-
-    fn draw_quick_mode(&mut self, ctx: &egui::Context) {
-        if let Some(prompt) = &mut self.password_prompt {
-            let lang = self.language;
-            let answer = egui::CentralPanel::default()
-                .show(ctx, |ui| {
-                    ui.add_space(14.0);
-                    ui.heading(i18n::tr(lang, "Password required"));
-                    ui.add_space(8.0);
-                    Self::password_form(ui, lang, prompt)
-                })
-                .inner;
-            match answer {
-                Some(true) => {
-                    self.submit_password();
-                    ctx.request_repaint();
+    fn poll_preview(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = self.preview_rx.take() {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.preview_loading = false;
+                    // An encrypted entry asks for the password instead of showing
+                    // a failed preview.
+                    if let Err(e) = &res {
+                        if let Some(wrong) = password_issue(e) {
+                            if let Some(l) = &self.listing {
+                                let archive = l.archive_path.clone();
+                                self.password_prompt = Some(PasswordPrompt {
+                                    retry: PasswordRetry::Preview { archive },
+                                    wrong,
+                                    input: String::new(),
+                                    visible: false,
+                                    focused: false,
+                                });
+                            }
+                            self.preview_result = None;
+                            return;
+                        }
+                    }
+                    if let Ok(PreviewContent::Image { base64_data, .. }) = &res {
+                        if let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, base64_data) {
+                            if let Ok(img) = image::load_from_memory(&bytes) {
+                                let rgba = img.to_rgba8();
+                                let size = [rgba.width() as usize, rgba.height() as usize];
+                                let ci = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                                self.preview_texture = Some(ctx.load_texture("preview", ci, egui::TextureOptions::LINEAR));
+                            }
+                        }
+                    }
+                    self.preview_result = Some(res);
                 }
-                Some(false) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                None => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.preview_rx = Some(rx);
+                }
+                Err(_) => {
+                    self.preview_loading = false;
+                }
             }
-            return;
         }
-        let (
-            busy,
-            status,
-            done,
-            had_error,
-            pct,
-            cur_file,
-            files_done,
-            files_total,
-            bytes_done,
-            bytes_total,
-            speed,
-            eta_ms,
-            elapsed_ms,
-            output,
-        ) = {
-            let s = self.shared.lock().unwrap();
-            let output = s.result.as_ref().and_then(|r| match r {
-                OpResult::Extract(Ok(sum)) | OpResult::Create(Ok(sum)) => {
-                    Some(sum.output_path.clone())
+        let single = if self.selected.len() == 1 {
+            self.selected.iter().next().cloned()
+        } else {
+            None
+        };
+        if single != self.preview_path {
+            self.preview_path = single.clone();
+            self.preview_result = None;
+            self.preview_texture = None;
+            if let Some(path) = single {
+                if let Some(l) = &self.listing {
+                    let archive_path = l.archive_path.clone();
+                    let password = if self.archive_password.is_empty() { None } else { Some(self.archive_password.clone()) };
+                    let encoding = self.name_encoding;
+                    self.preview_loading = true;
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.preview_rx = Some(rx);
+                    thread::spawn(move || {
+                        let res = rustyrar_core::preview_entry_with(&archive_path, &path, password.as_deref(), encoding)
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(res);
+                    });
                 }
+            } else {
+                self.preview_loading = false;
+            }
+        }
+    }
+
+    /// Progress window opened from the Explorer menu.
+    fn draw_quick_mode(&mut self, ctx: &egui::Context) {
+        mica::resize_edges(ctx);
+        let (busy, status, done, had_error, has_warning, pct, cur_file, stats, summary) = {
+            let s = self.shared.lock().unwrap();
+            let summary = match &s.result {
+                Some(OpResult::Extract(Ok(os), _)) => Some((os.bytes_processed, os.elapsed_ms, os.average_speed_mb_s, os.output_path.clone())),
+                Some(OpResult::Create(Ok(os))) => Some((os.bytes_processed, os.elapsed_ms, os.average_speed_mb_s, os.output_path.clone())),
+                Some(OpResult::Test(Ok(ts))) => Some((ts.bytes_verified, ts.elapsed_ms, 0.0, ts.archive_path.clone())),
                 _ => None,
-            });
+            };
             (
                 s.busy,
                 s.status.clone(),
                 s.done,
                 s.had_error,
+                s.has_warning,
                 s.progress_pct,
                 s.current_file.clone(),
-                s.files_done,
-                s.files_total,
-                s.bytes_done,
-                s.bytes_total,
-                s.speed_mb_s,
-                s.eta_ms,
-                s.elapsed_ms,
-                output,
+                QuickStats {
+                    elapsed_ms: s.elapsed_ms,
+                    eta_ms: s.eta_ms,
+                    speed_mb_s: s.speed_mb_s,
+                    files: (s.files_done, s.files_total),
+                    bytes: (s.bytes_done, s.bytes_total),
+                },
+                summary,
             )
         };
         let lang = self.language;
-        let is_quick = matches!(
-            self.mode,
-            LaunchMode::QuickExtract { .. } | LaunchMode::QuickCreate { .. }
-        );
+        let asking = self.password_prompt.is_some();
+        let cancelled = self.cancel.is_cancelled();
+        let failed = had_error && !asking && (!cancelled || status.starts_with(DELETE_FAILED));
+        let paused = busy && self.cancel.is_paused();
 
-        // Close a quick window by itself after a success. On an error or a cancel
-        // the window stays open, so the message can be read.
+        // Close by itself after a success. On an error, a warning or a cancel the window stays open,
+        // so the message can be read. The delay (and whether this happens at all) is configurable
+        // in Settings ("Close when done").
         let mut closes_in: Option<u64> = None;
-        if is_quick && done && !had_error {
+        if let Some(delay) = self.quick_close_delay_secs.filter(|_| done && !had_error && !has_warning) {
             let started = *self
                 .quick_close_at
                 .get_or_insert_with(std::time::Instant::now);
-            let left = std::time::Duration::from_secs(Self::QUICK_AUTO_CLOSE_SECS)
+            let left = std::time::Duration::from_secs(delay)
                 .saturating_sub(started.elapsed());
             if left.is_zero() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1085,105 +2431,211 @@ impl RustyRarApp {
             self.quick_close_at = None;
         }
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(14.0);
-                ui.heading(
-                    RichText::new(if matches!(self.mode, LaunchMode::QuickCreate { .. }) {
-                        i18n::tr(lang, "RustyRAR — Creating Archive")
-                    } else {
-                        i18n::tr(lang, "RustyRAR — Extracting")
-                    })
-                    .size(18.0)
-                    .strong(),
+        let (archive, folder, heading) = match &self.mode {
+            LaunchMode::QuickExtract { archive, target } => (
+                archive,
+                Some(rustyrar_core::resolve_extract_destination(archive, target)),
+                "RustyRAR — Extracting",
+            ),
+            LaunchMode::QuickCreate { output, .. } => (
+                output,
+                output.parent().map(ToOwned::to_owned),
+                "RustyRAR — Creating Archive",
+            ),
+            LaunchMode::QuickTest { archive } => (archive, None, "RustyRAR — Testing"),
+            LaunchMode::Normal(_) | LaunchMode::AddToArchive { .. } => return,
+        };
+        // Rar.exe writes .rar archives on its own and cannot be paused from here. A job that deletes
+        // the source cannot be paused either: a file changed during the pause would be deleted
+        // without its changes being in the archive.
+        let can_pause = !matches!(&self.mode, LaunchMode::QuickCreate { output, delete_source, .. }
+            if *delete_source
+                || rustyrar_core::detect_by_extension(output).is_ok_and(|f| f == ArchiveFormat::Rar));
+        let archive_name = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let frac = if done && !had_error { 1.0 } else { (pct / 100.0).clamp(0.0, 1.0) };
+        let heading = i18n::tr(lang, if asking { "Password required" } else { heading });
+        let title = if busy {
+            format!("{:.0}% — {archive_name}", frac * 100.0)
+        } else {
+            format!("{archive_name} — {APP_TITLE}")
+        };
+        if title != self.quick_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.quick_title = title;
+        }
+
+        let p = self.palette();
+        let fill = ctx.style().visuals.panel_fill;
+        // `Some(true)` accepts the password, `Some(false)` cancels.
+        let mut answer: Option<bool> = None;
+
+        if mica::CUSTOM_FRAME {
+            egui::TopBottomPanel::top("quick_title")
+                .exact_height(36.0)
+                .frame(Frame::none().fill(fill))
+                .show_separator_line(false)
+                .show(ctx, |ui| {
+                    let rect = ui.max_rect();
+                    mica::drag_zone(ui, rect, true);
+                    let text = Rect::from_min_max(rect.min + vec2(20.0, 0.0), rect.max - vec2(146.0, 0.0));
+                    mica::text_in(ui, text, heading, FontId::proportional(12.0), p.sub, Align2::LEFT_CENTER);
+                    mica::caption_buttons(ui, &p, lang, mica::QUICK_CAPTION);
+                });
+        }
+
+        egui::TopBottomPanel::bottom("quick_buttons")
+            .exact_height(62.0)
+            .frame(Frame::none().fill(fill))
+            .show_separator_line(false)
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let round = Rounding { sw: 8.0, se: 8.0, ..Rounding::ZERO };
+                ui.painter().rect_filled(rect, round, p.footer);
+                ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0_f32, p.line));
+                let inner = rect.shrink2(vec2(20.0, 14.0));
+                let mut ui = ui.new_child(
+                    UiBuilder::new().max_rect(inner).layout(Layout::right_to_left(Align::Center)),
                 );
-                ui.add_space(8.0);
-                ui.label(RichText::new(status).color(if had_error && !self.cancel.is_cancelled() {
-                    Color32::from_rgb(248, 113, 113)
-                } else {
-                    Color32::GRAY
-                }));
-                ui.add_space(10.0);
-                let frac = (pct / 100.0).clamp(0.0, 1.0);
-                ui.add(
-                    egui::ProgressBar::new(if done && !had_error { 1.0 } else { frac })
-                        .desired_width(420.0)
-                        .fill(ACCENT),
-                );
-                ui.label(RichText::new(format!("{:.0}%", frac * 100.0)).monospace());
-                if busy {
-                    if files_total > 0 {
-                        ui.label(
-                            RichText::new(i18n::trf(
-                                lang,
-                                "Files: {} / {}",
-                                &[&files_done.to_string(), &files_total.to_string()],
-                            ))
-                            .small()
-                            .monospace(),
-                        );
+                const W: f32 = 112.0;
+                let cancel = i18n::tr(lang, "Cancel");
+                if asking {
+                    if mica::button(&mut ui, &p, cancel, None, Kind::Normal, true, W).clicked() {
+                        answer = Some(false);
                     }
-                    if bytes_total > 0 {
-                        ui.label(
-                            RichText::new(i18n::trf(
-                                lang,
-                                "Size: {} / {}",
-                                &[&fmt_bytes(bytes_done), &fmt_bytes(bytes_total)],
-                            ))
-                            .small()
-                            .monospace(),
-                        );
+                    if mica::button(&mut ui, &p, i18n::tr(lang, "OK"), None, Kind::Primary, true, W).clicked() {
+                        answer = Some(true);
                     }
-                    let mut parts: Vec<String> = Vec::new();
-                    if speed > 0.0 {
-                        parts.push(i18n::trf(lang, "Speed: {} MB/s", &[&format!("{speed:.1}")]));
-                    }
-                    if let Some(eta) = eta_ms {
-                        parts.push(i18n::trf(
-                            lang,
-                            "ETA: {}s",
-                            &[&format!("{:.0}", eta as f64 / 1000.0)],
-                        ));
-                    }
-                    if elapsed_ms > 0 {
-                        parts.push(i18n::trf(
-                            lang,
-                            "Elapsed: {}s",
-                            &[&format!("{:.1}", elapsed_ms as f64 / 1000.0)],
-                        ));
-                    }
-                    if !parts.is_empty() {
-                        ui.label(RichText::new(parts.join("  ·  ")).small().monospace());
-                    }
-                    if !cur_file.is_empty() {
-                        ui.label(RichText::new(cur_file).small().weak());
-                    }
-                } else if let Some(out) = output {
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(i18n::trf(lang, "Output: {}", &[&out.display().to_string()]))
-                            .small()
-                            .weak(),
-                    );
-                }
-                ui.add_space(12.0);
-                if busy {
-                    if ui.button(i18n::tr(lang, "Cancel")).clicked() {
+                } else if busy {
+                    if mica::button(&mut ui, &p, cancel, None, Kind::Normal, true, W).clicked() {
                         self.cancel.cancel();
                     }
-                } else if ui.button(i18n::tr(lang, "Close")).clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                if let Some(left) = closes_in {
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(i18n::trf(lang, "Closes in {}s", &[&left.to_string()]))
-                            .small()
-                            .weak(),
-                    );
+                    let label = i18n::tr(lang, if paused { "Resume" } else { "Pause" });
+                    if mica::button(&mut ui, &p, label, None, Kind::Primary, can_pause, W).clicked() {
+                        self.cancel.set_paused(!paused);
+                    }
+                    if mica::button(&mut ui, &p, i18n::tr(lang, "Background"), None, Kind::Normal, true, W).clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+                } else {
+                    let close = i18n::tr(lang, "Close");
+                    if mica::button(&mut ui, &p, close, None, Kind::Normal, true, W).clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    if let Some(left) = closes_in {
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let text = i18n::trf(lang, "Closes in {}s", &[&left.to_string()]);
+                            ui.label(RichText::new(text).size(13.0).color(p.sub));
+                        });
+                    }
                 }
             });
-        });
+
+        let top = if mica::CUSTOM_FRAME { 4.0 } else { 16.0 };
+        egui::CentralPanel::default()
+            .frame(
+                Frame::none()
+                    .fill(fill)
+                    .inner_margin(Margin { left: 20.0, right: 20.0, top, bottom: 0.0 }),
+            )
+            .show(ctx, |ui| {
+                // Archive, destination and percentage
+                let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
+                if let Some(tex) = &self.logo_tex {
+                    let logo = Rect::from_min_size(head.min + vec2(0.0, 1.0), Vec2::splat(44.0));
+                    egui::Image::new((tex.id(), logo.size())).paint_at(ui, logo);
+                }
+                let mut right = head.right();
+                if !asking && !failed {
+                    let unit = Rect::from_min_max(pos2(right - 20.0, head.top()), head.max - vec2(0.0, 6.0));
+                    mica::text_in(ui, unit, "%", mica::semibold(18.0), p.sub, Align2::RIGHT_BOTTOM);
+                    let number =
+                        Rect::from_min_max(pos2(right - 100.0, head.top()), pos2(right - 21.0, head.bottom()));
+                    let value = format!("{:.0}", frac * 100.0);
+                    let used =
+                        mica::text_in(ui, number, &value, mica::semibold(32.0), p.text, Align2::RIGHT_CENTER);
+                    right = number.right() - used - 14.0;
+                }
+                let name = Rect::from_min_max(head.min + vec2(58.0, 0.0), pos2(right, head.top() + 27.0));
+                mica::text_in(ui, name, &archive_name, mica::semibold(19.0), p.text, Align2::LEFT_CENTER);
+                let sub = Rect::from_min_max(pos2(name.left(), name.bottom()), pos2(right, head.bottom()));
+                let place = match &folder {
+                    Some(f) => i18n::trf(lang, "Output: {}", &[&f.display().to_string()]),
+                    None => archive.parent().map(|f| f.display().to_string()).unwrap_or_default(),
+                };
+                mica::text_in(ui, sub, &place, FontId::proportional(13.0), p.sub, Align2::LEFT_CENTER);
+                ui.add_space(8.0);
+
+                if let Some(prompt) = &mut self.password_prompt {
+                    if Self::password_fields(ui, &p, lang, prompt) {
+                        answer = Some(true);
+                    }
+                } else if failed || has_warning {
+                    Frame::none()
+                        .fill(p.error_fill)
+                        .rounding(Rounding::same(7.0))
+                        .stroke(Stroke::new(1.0_f32, p.error.gamma_multiply(0.35)))
+                        .inner_margin(Margin::symmetric(14.0, 12.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_top(|ui| {
+                                let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                                mica::icon(ui.painter(), r.center(), 18.0, Icon::Warn, p.error);
+                                ScrollArea::vertical().max_height(70.0).show(ui, |ui| {
+                                    ui.add(egui::Label::new(status.as_str()).wrap());
+                                });
+                            });
+                        });
+                } else {
+                    let color = if paused || cancelled { p.sub } else { ACCENT };
+                    progress_bar(ui, &p, ui.available_width(), frac, color);
+                    let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+                    let (text, color) = if paused {
+                        (i18n::tr(lang, "Paused"), p.sub)
+                    } else if busy {
+                        (cur_file.as_str(), p.text)
+                    } else if cancelled {
+                        (status.as_str(), p.text)
+                    } else {
+                        (status.as_str(), p.ok)
+                    };
+                    mica::text_in(ui, line, text, FontId::proportional(13.0), color, Align2::LEFT_CENTER);
+                    ui.add_space(4.0);
+                    if busy {
+                        stats.draw(ui, &p, lang, paused);
+                    } else if done && !had_error && !has_warning {
+                        // Completion summary, mirroring OperationCenter.
+                        if let Some((bytes, elapsed, speed, out)) = &summary {
+                            let line = format!(
+                                "Completed — {} at {:.1} MB/s in {}",
+                                fmt_bytes(*bytes),
+                                speed,
+                                fmt_clock(*elapsed)
+                            );
+                            let (r1, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+                            mica::text_in(ui, r1, &line, mica::semibold(13.0), p.ok, Align2::LEFT_CENTER);
+                            let src_line = archive.display().to_string();
+                            let (r2, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+                            mica::text_in(ui, r2, &src_line, FontId::proportional(12.0), p.sub, Align2::LEFT_CENTER);
+                            let out_line = format!("Output: {}", out.display());
+                            let (r3, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+                            mica::text_in(ui, r3, &out_line, FontId::proportional(12.0), p.sub, Align2::LEFT_CENTER);
+                        }
+                    }
+                }
+            });
+        mica::outline(ctx, &p, self.backdrop);
+
+        if asking && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            answer = Some(false);
+        }
+        match answer {
+            Some(true) => {
+                self.accept_password();
+                ctx.request_repaint();
+            }
+            Some(false) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            None => {}
+        }
         if busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         } else if closes_in.is_some() {
@@ -1206,390 +2658,637 @@ impl RustyRarApp {
         }
     }
 
-    fn toolbar_btn(ui: &mut egui::Ui, label: &str, glyph: &str, glyph_color: Color32, enabled: bool) -> bool {
-        let desired = Vec2::new(66.0, 56.0);
-        let (rect, resp) = ui.allocate_exact_size(
-            desired,
-            if enabled {
-                egui::Sense::click()
+    fn go_to_dir(&mut self, dir: String) {
+        self.current_dir = dir;
+        self.selected.clear();
+        self.select_anchor = None;
+    }
+
+    fn set_theme(&mut self, theme: ThemeMode) {
+        self.theme = theme;
+        Self::save_theme(theme);
+    }
+
+    /// Runs a command from the toolbar, the menus or the details panel.
+    /// Every extract command uses the selected rows, or the whole archive if there are none.
+    fn run_action(&mut self, ctx: &egui::Context, action: Action) {
+        let lang = self.language;
+        let archive = self.listing.as_ref().map(|l| l.archive_path.clone());
+        match (action, archive) {
+            (Action::Add, _) => self.show_create = true,
+            (Action::Open, _) => {
+                if let Some(p) = dialogs::open_archive_dialog(lang) {
+                    self.open_archive(p);
+                }
+            }
+            (Action::ExtractHere, Some(a)) => {
+                self.start_extract(a, ExtractTarget::Here, self.selection_for_extract(), true);
+            }
+            (Action::ExtractFolder, Some(a)) => {
+                self.start_extract(a, ExtractTarget::ToFolder, self.selection_for_extract(), true);
+            }
+            (Action::ExtractTo, Some(a)) => {
+                self.extract_dest = a
+                    .parent()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                self.extract_overwrite = true;
+                self.extract_new_folder = false;
+                self.extract_archive = Some(a);
+                self.show_extract = true;
+            }
+            (Action::Smart, Some(a)) => {
+                if let Some(target) = self.listing.as_ref().map(Self::smart_extract_target) {
+                    let place = match target {
+                        ExtractTarget::Here => "Here (single root item)",
+                        ExtractTarget::ToFolder => "New subfolder (multiple items)",
+                        ExtractTarget::Custom(_) => "Custom",
+                    };
+                    self.toast = Some(i18n::trf(lang, "Smart Extract → {}", &[i18n::tr(lang, place)]));
+                    self.start_extract(a, target, self.selection_for_extract(), true);
+                }
+            }
+            (Action::Test, Some(a)) => self.start_test(a),
+            (Action::SetNameEncoding(encoding), Some(a)) => {
+                self.read_archive(a, false, encoding);
+            }
+            (Action::SaveUtf8Copy, Some(a)) => {
+                let stem = rustyrar_core::archive_folder_stem(&a);
+                let name = format!("{stem} (UTF-8).zip");
+                if let Some(out) = dialogs::save_archive_dialog(lang, a.parent(), &name, "zip") {
+                    self.start_utf8_copy(a, out);
+                }
+            }
+            (Action::Find, Some(_)) => ctx.memory_mut(|m| m.request_focus(Id::new(FILTER_ID))),
+            (Action::Info, Some(_)) => self.show_details = !self.show_details,
+            (Action::Settings, _) => self.show_settings = true,
+            (Action::ClearView, _) => {
+                self.listing = None;
+                self.filter.clear();
+                self.go_to_dir(String::new());
+            }
+            (Action::OpenEntry, Some(a)) => self.open_entry(a),
+            #[cfg(windows)]
+            (Action::DragOut, Some(a)) => self.start_drag_out(a),
+            #[cfg(target_os = "linux")]
+            (Action::DragOut, Some(a)) => self.start_drag_out(ctx, a),
+            _ => {}
+        }
+    }
+
+    /// Right panel: facts about the open archive and the extract buttons.
+    fn draw_details(&self, ui: &mut egui::Ui, p: &Palette, l: &ArchiveListing, ready: bool) -> Option<Action> {
+        let lang = self.language;
+        let mut action = None;
+        let full = ui.available_width();
+        if let Some(tex) = &self.logo_tex {
+            ui.image((tex.id(), Vec2::splat(72.0)));
+        }
+        ui.add_space(4.0);
+        let name = l.archive_path.file_name().unwrap_or_default().to_string_lossy();
+        let folder = l.archive_path.parent().map(|f| f.display().to_string()).unwrap_or_default();
+        ui.add(egui::Label::new(RichText::new(name).font(mica::semibold(19.0))).truncate());
+        ui.add(egui::Label::new(RichText::new(folder).size(13.0).color(p.sub)).truncate());
+        ui.add_space(12.0);
+        // The same savings percentage as the "Ratio" column, for the whole archive.
+        let ratio = if l.total_uncompressed > 0 {
+            let packed = l.total_compressed as f64 / l.total_uncompressed as f64;
+            format!("{:.1}%", (1.0 - packed) * 100.0)
+        } else {
+            "—".to_owned()
+        };
+        // The facts and the preview scroll; the buttons stay at the bottom.
+        // This keeps the preview from hiding under the buttons in a short window.
+        let reserve = 3.0 * 38.0 + 2.0 * 8.0 + 12.0 + 22.0;
+        let body_h = (ui.available_height() - reserve).max(80.0);
+        let mut facts = vec![
+            ("Type", l.format_label.to_string()),
+            ("Files", l.entry_count.to_string()),
+            ("Folders", l.folder_count.to_string()),
+            ("Size", fmt_bytes(l.total_uncompressed)),
+            ("Packed", fmt_bytes(l.total_compressed)),
+            ("Ratio", ratio),
+        ];
+        if !self.selected.is_empty() {
+            facts.push(("Selected", self.selected.len().to_string()));
+        }
+        ui.allocate_ui_with_layout(vec2(full, body_h), Layout::top_down(Align::Min), |ui| {
+            ScrollArea::vertical()
+                .id_salt("details_body")
+                .auto_shrink([false; 2])
+                .show(ui, |ui| {
+                    for (label, value) in facts {
+                        let (row, _) = ui.allocate_exact_size(vec2(full, 21.0), Sense::hover());
+                        let font = FontId::proportional(13.0);
+                        mica::text_in(ui, row, i18n::tr(lang, label), font.clone(), p.sub, Align2::LEFT_CENTER);
+                        mica::text_in(ui, row, &value, font, p.text, Align2::RIGHT_CENTER);
+                    }
+
+                    // Preview of the single selected entry, if any.
+                    if self.selected.len() == 1 {
+                        ui.add_space(8.0);
+                        if self.preview_loading {
+                            ui.label(RichText::new("Loading preview...").color(p.sub).size(12.0));
+                        } else if let Some(res) = &self.preview_result {
+                            match res {
+                                Ok(PreviewContent::Text { text, truncated, .. }) => {
+                                    ScrollArea::vertical().id_salt("preview_text").max_height(220.0).show(ui, |ui| {
+                                        ui.label(RichText::new(text).font(FontId::monospace(11.0)).color(p.text));
+                                    });
+                                    if *truncated {
+                                        ui.label(RichText::new("... (truncated)").color(p.sub).size(10.0));
+                                    }
+                                }
+                                Ok(PreviewContent::Image { .. }) => {
+                                    if let Some(tex) = &self.preview_texture {
+                                        let size = tex.size_vec2();
+                                        let scale = (full / size.x).min(220.0 / size.y).min(1.0);
+                                        let img_size = size * scale;
+                                        ui.image((tex.id(), img_size));
+                                    }
+                                }
+                                Ok(PreviewContent::Binary { message, .. }) => {
+                                    ui.label(RichText::new(message).color(p.sub).size(12.0));
+                                }
+                                Err(e) => {
+                                    ui.label(RichText::new(format!("Preview failed: {e}")).color(Color32::from_rgb(220, 80, 80)).size(12.0));
+                                }
+                            }
+                        }
+                    }
+                });
+        });
+        ui.add_space(8.0);
+        // The space the extract needs, so it is clear before the work starts.
+        let needed = if self.selected.is_empty() {
+            l.total_uncompressed
+        } else {
+            l.entries
+                .iter()
+                .filter(|e| !e.is_dir && self.selected.contains(&e.path))
+                .map(|e| e.size)
+                .fold(0u64, u64::saturating_add)
+        };
+        let line = i18n::trf(lang, "Needs about {} of free space", &[&fmt_bytes(needed)]);
+        ui.label(RichText::new(line).size(12.0).color(p.sub));
+        ui.add_space(4.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            for (label, icon, kind, act) in [
+                ("Extract Here", Some(Icon::ExtractTo), Kind::Primary, Action::ExtractHere),
+                ("Extract to Folder", None, Kind::Normal, Action::ExtractFolder),
+                ("Extract To...", None, Kind::Normal, Action::ExtractTo),
+            ] {
+                if mica::button(ui, p, i18n::tr(lang, label), icon, kind, ready, full).clicked() {
+                    action = Some(act);
+                }
+            }
+        });
+        action
+    }
+
+    /// Up button and the path of the current folder inside the archive.
+    fn draw_breadcrumbs(&mut self, ui: &mut egui::Ui, p: &Palette, l: &ArchiveListing) {
+        let mut go: Option<String> = None;
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
+        let mut ui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(row.shrink2(vec2(6.0, 4.0)))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let can_up = !self.current_dir.is_empty();
+        if mica::named_button(&mut ui, p, "", Some(Icon::Up), Kind::Subtle, can_up, 34.0, "..").clicked() {
+            go = Some(parent_dir(&self.current_dir));
+        }
+        ScrollArea::horizontal().id_salt("breadcrumbs").stick_to_right(true).show(&mut ui, |ui| {
+            let root = l.archive_path.file_name().unwrap_or(l.archive_path.as_os_str()).to_string_lossy();
+            let mut crumbs = vec![(root.into_owned(), String::new())];
+            let mut path = String::new();
+            for part in self.current_dir.split('/').filter(|s| !s.is_empty()) {
+                if !path.is_empty() {
+                    path.push('/');
+                }
+                path.push_str(part);
+                crumbs.push((rustyrar_core::visible_name(part).into_owned(), path.clone()));
+            }
+            let last = crumbs.len() - 1;
+            for (i, (label, target)) in crumbs.into_iter().enumerate() {
+                if i > 0 {
+                    ui.label(RichText::new("›").color(p.sub));
+                }
+                let text = RichText::new(label).size(13.0);
+                let text = if i == last {
+                    text.font(mica::semibold(13.0)).color(p.text)
+                } else {
+                    text.color(p.sub)
+                };
+                if ui.add(egui::Button::new(text).frame(false)).clicked() && i != last {
+                    go = Some(target);
+                }
+            }
+        });
+        if let Some(dir) = go {
+            self.go_to_dir(dir);
+        }
+    }
+
+    /// Encoding of the file names, for an archive that does not say it.
+    fn draw_name_encoding(
+        &self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        used: NameEncoding,
+        ready: bool,
+    ) -> Option<Action> {
+        let lang = self.language;
+        let label = |encoding: NameEncoding| {
+            let name = i18n::tr(lang, encoding.label());
+            if encoding == NameEncoding::Auto && self.name_encoding == NameEncoding::Auto {
+                format!("{name} ({})", i18n::tr(lang, used.label()))
             } else {
-                egui::Sense::hover()
-            },
-        );
-        let bg = if enabled && resp.hovered() {
-            ui.visuals().widgets.hovered.bg_fill
-        } else {
-            Color32::TRANSPARENT
+                name.to_owned()
+            }
         };
-        let stroke = if enabled && resp.hovered() {
-            Stroke::new(1.0_f32, ACCENT)
-        } else {
-            Stroke::NONE
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
+        let mut ui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(row.shrink2(vec2(12.0, 4.0)))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        ui.add_enabled_ui(ready, |ui| {
+            let mut action = None;
+            let mut chosen = self.name_encoding;
+            ui.label(RichText::new(i18n::tr(lang, "File name encoding")).size(13.0).color(p.sub));
+            egui::ComboBox::from_id_salt("name_encoding")
+                .width(170.0)
+                .height(360.0)
+                .selected_text(label(chosen))
+                .show_ui(ui, |ui| {
+                    for encoding in NameEncoding::ALL {
+                        ui.selectable_value(&mut chosen, encoding, label(encoding));
+                    }
+                });
+            if chosen != self.name_encoding {
+                action = Some(Action::SetNameEncoding(chosen));
+            }
+            let save = i18n::tr(lang, "Save a copy with UTF-8 names");
+            if mica::button(ui, p, save, None, Kind::Normal, ready, 0.0).clicked() {
+                action = Some(Action::SaveUtf8Copy);
+            }
+            action
+        })
+        .inner
+    }
+
+    /// File list of the current folder. Only the visible rows are drawn, so it needs no limit.
+    fn draw_entries(&mut self, ui: &mut egui::Ui, p: &Palette, l: &ArchiveListing, ready: bool) -> Option<Action> {
+        const ROW: f32 = 34.0;
+        // Name, share of the width, aligned to the right, narrowest table that shows it
+        // WinRAR column order: Name, Size, Packed, Type, Modified, CRC, then
+        // RustyRAR extras (Ratio, Method). Attributes are not provided by the core.
+        const COLS: [(&str, f32, bool, f32); 8] = [
+            ("Name", 0.26, false, 0.0),
+            ("Size", 0.10, true, 0.0),
+            ("Packed", 0.10, true, 480.0),
+            ("Type", 0.12, false, 560.0),
+            ("Modified", 0.17, false, 0.0),
+            ("CRC", 0.09, true, 720.0),
+            ("Ratio", 0.08, true, 800.0),
+            ("Method", 0.08, false, 900.0),
+        ];
+        let lang = self.language;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        self.draw_breadcrumbs(ui, p, l);
+        let mut action = l.name_encoding.and_then(|used| self.draw_name_encoding(ui, p, used, ready));
+        if self.disguised_names > 0 {
+            let key = "File names with hidden direction marks: {}. Check the real file type before you open them.";
+            let text = i18n::trf(lang, key, &[&self.disguised_names.to_string()]);
+            let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+            let mut cell = row.shrink2(vec2(12.0, 0.0));
+            mica::icon(ui.painter(), cell.left_center() + vec2(8.0, 0.0), 16.0, Icon::Warn, p.error);
+            cell.min.x += 26.0;
+            mica::text_in(ui, cell, &text, FontId::proportional(13.0), p.error, Align2::LEFT_CENTER);
+            resp.on_hover_text(text);
+        }
+
+        let filter_lower = self.filter.trim().to_lowercase();
+        let show_up = filter_lower.is_empty() && !self.current_dir.is_empty();
+        let rows = build_dir_view(&l.entries, &self.current_dir, &filter_lower);
+        let mut navigate_to: Option<String> = None;
+
+        let ctx = ui.ctx().clone();
+        if !ctx.wants_keyboard_input() {
+            if show_up && ctx.input(|i| i.key_pressed(egui::Key::Backspace)) {
+                navigate_to = Some(parent_dir(&self.current_dir));
+            }
+            // Ctrl+A selects all visible rows; Up/Down move a single selection.
+            let (select_all, down, up) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::A) && (i.modifiers.command || i.modifiers.ctrl),
+                    i.key_pressed(egui::Key::ArrowDown),
+                    i.key_pressed(egui::Key::ArrowUp),
+                )
+            });
+            if select_all {
+                self.selected = rows.iter().map(|r| r.full_path.clone()).collect();
+                self.select_anchor = rows.first().map(|r| r.full_path.clone());
+            }
+            if down {
+                move_row_selection(&rows, 1, &mut self.selected, &mut self.select_anchor);
+            }
+            if up {
+                move_row_selection(&rows, -1, &mut self.selected, &mut self.select_anchor);
+            }
+            // Ctrl+C puts the selected files on the clipboard. egui-winit turns
+            // Ctrl+C into Event::Copy, so the key press alone never arrives.
+            #[cfg(windows)]
+            if !self.selected.is_empty()
+                && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)))
+            {
+                action = Some(Action::DragOut);
+            }
+        }
+
+        // A narrow table hides the columns that matter less.
+        let width = ui.available_width();
+        let share = |i: usize| if width >= COLS[i].3 { COLS[i].1 } else { 0.0 };
+        let total: f32 = (0..COLS.len()).map(share).sum();
+        let cells = |row: Rect| {
+            let mut x = row.left();
+            [0, 1, 2, 3, 4, 5, 6, 7].map(|i| {
+                let w = row.width() * share(i) / total;
+                let cell = Rect::from_min_size(pos2(x, row.top()), vec2(w, row.height()));
+                x += w;
+                cell.shrink2(vec2(12.0_f32.min(w / 2.0), 0.0))
+            })
         };
-        ui.painter().rect(rect, Rounding::same(4.0), bg, stroke);
-        let gcol = if enabled { glyph_color } else { Color32::from_gray(110) };
-        let tcol = if enabled { ui.visuals().text_color() } else { Color32::from_gray(110) };
-        ui.painter().text(
-            rect.center_top() + Vec2::new(0.0, 20.0),
-            egui::Align2::CENTER_CENTER,
-            glyph,
-            egui::FontId::proportional(20.0),
-            gcol,
-        );
-        ui.painter().text(
-            rect.center_bottom() - Vec2::new(0.0, 11.0),
-            egui::Align2::CENTER_CENTER,
-            label,
-            egui::FontId::proportional(11.5),
-            tcol,
-        );
-        enabled && resp.clicked()
+        let align = |i: usize| if COLS[i].2 { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+
+        let (head, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
+        for (i, cell) in cells(head).into_iter().enumerate() {
+            if share(i) > 0.0 {
+                let label = i18n::tr(lang, COLS[i].0);
+                mica::text_in(ui, cell, label, FontId::proportional(12.0), p.sub, align(i));
+            }
+        }
+        for y in [head.top(), head.bottom()] {
+            ui.painter().hline(head.x_range(), y, Stroke::new(1.0_f32, p.line));
+        }
+
+        if rows.is_empty() && !show_up {
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(i18n::tr(lang, "Nothing to show")).color(p.sub));
+            });
+            return action;
+        }
+        let first = usize::from(show_up);
+        let table_rect = ui.clip_rect();
+        let mut row_rects: Vec<(egui::Rect, String)> = Vec::new();
+        ScrollArea::vertical()
+            .id_salt(("entries_scroll", &self.current_dir))
+            .auto_shrink([false; 2])
+            .show_rows(ui, ROW, rows.len() + first, |ui, range| {
+                for line in range {
+                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click_and_drag());
+                    let row = line.checked_sub(first).map(|idx| (idx, &rows[idx]));
+                    let is_sel = row.is_some_and(|(_, r)| self.selected.contains(&r.full_path));
+                    let name = row.map_or("..".into(), |(_, r)| rustyrar_core::visible_name(&r.display_name));
+                    let name = name.as_ref();
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, is_sel, name)
+                    });
+                    let back = rect.shrink2(vec2(4.0, 1.0));
+                    if is_sel {
+                        ui.painter().rect_filled(back, Rounding::same(5.0), p.selected);
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(back, Rounding::same(5.0), p.button);
+                    }
+
+                    let (glyph, tint) = match row {
+                        Some((_, r)) if !r.is_dir && r.encrypted => (Icon::Lock, p.icon),
+                        Some((_, r)) if !r.is_dir => (Icon::File, p.sub),
+                        _ => (Icon::Folder, p.icon),
+                    };
+                    let values = row.map(|(_, r)| Self::row_values(lang, r)).unwrap_or_default();
+                    let mut cut = false;
+                    for (i, mut cell) in cells(rect).into_iter().enumerate() {
+                        if share(i) == 0.0 {
+                            continue;
+                        }
+                        let font = FontId::proportional(13.0);
+                        if i == 0 {
+                            mica::icon(ui.painter(), cell.left_center() + vec2(8.0, 0.0), 16.0, glyph, tint);
+                            cell.min.x += 26.0;
+                            let used = mica::text_in(ui, cell, name, font, p.text, align(i));
+                            cut = used > cell.width() - 10.0;
+                        } else {
+                            let color = if is_sel { p.text } else { p.sub };
+                            mica::text_in(ui, cell, &values[i - 1], font, color, align(i));
+                        }
+                    }
+
+                    let Some((idx, row)) = row else {
+                        if resp.double_clicked() {
+                            navigate_to = Some(parent_dir(&self.current_dir));
+                        }
+                        continue;
+                    };
+                    row_rects.push((rect, row.full_path.clone()));
+                    if resp.clicked() || resp.secondary_clicked() {
+                        let (shift, toggle) =
+                            ui.input(|i| (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl));
+                        // Right-click on a selected row keeps the whole selection.
+                        if !(resp.secondary_clicked() && is_sel) {
+                            apply_row_click(
+                                &rows,
+                                idx,
+                                shift,
+                                toggle,
+                                &mut self.selected,
+                                &mut self.select_anchor,
+                            );
+                        }
+                    }
+                    if resp.double_clicked() {
+                        if row.is_dir {
+                            navigate_to = Some(row.full_path.clone());
+                        } else if ready {
+                            self.selected = std::iter::once(row.full_path.clone()).collect();
+                            action = Some(Action::OpenEntry);
+                        }
+                    }
+                    #[cfg(any(windows, target_os = "linux"))]
+                    if ready && resp.drag_started() {
+                        if !self.selected.contains(&row.full_path) {
+                            self.selected.clear();
+                            self.selected.insert(row.full_path.clone());
+                            self.select_anchor = Some(row.full_path.clone());
+                        }
+                        action = Some(Action::DragOut);
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.add_enabled(ready || row.is_dir, egui::Button::new(i18n::tr(lang, "Open"))).clicked() {
+                            ui.close_menu();
+                            if row.is_dir {
+                                navigate_to = Some(row.full_path.clone());
+                            } else {
+                                self.selected = std::iter::once(row.full_path.clone()).collect();
+                                action = Some(Action::OpenEntry);
+                            }
+                        }
+                        for (label, act) in
+                            [("Extract Here", Action::ExtractHere), ("Extract To...", Action::ExtractTo)]
+                        {
+                            if ui.add_enabled(ready, egui::Button::new(i18n::tr(lang, label))).clicked() {
+                                ui.close_menu();
+                                action = Some(act);
+                            }
+                        }
+                        #[cfg(windows)]
+                        if ui
+                            .add_enabled(ready, egui::Button::new(i18n::tr(lang, "Copy")))
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            action = Some(Action::DragOut);
+                        }
+                    });
+                    // The full name only matters when the column cuts it.
+                    if cut {
+                        resp.on_hover_text_at_pointer(name);
+                    }
+                }
+            });
+
+        // Swipe selection: press the left button, drag over rows, and every row
+        // under the box joins the selection. A drag may start on a row or on the
+        // empty space below it.
+        let (pressed, down, pointer) = ui.input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.interact_pos(),
+            )
+        });
+        if pressed {
+            if let Some(pos) = pointer {
+                // A press on a row starts a file drag, not a selection box.
+                let on_row = row_rects.iter().any(|(rect, _)| rect.contains(pos));
+                if table_rect.contains(pos) && !on_row {
+                    self.drag_start = Some(pos);
+                    self.drag_base = self.selected.clone();
+                }
+            }
+        }
+        if let (Some(start), Some(pos)) = (self.drag_start, pointer) {
+            if down {
+                let box_rect = egui::Rect::from_two_pos(start, pos);
+                if box_rect.width() > 3.0 || box_rect.height() > 3.0 {
+                    let mut next = self.drag_base.clone();
+                    for (rect, path) in &row_rects {
+                        if rect.intersects(box_rect) {
+                            next.insert(path.clone());
+                        }
+                    }
+                    if next != self.selected {
+                        self.selected = next;
+                        self.select_anchor = row_rects
+                            .iter()
+                            .find(|(rect, _)| rect.intersects(box_rect))
+                            .map(|(_, path)| path.clone());
+                        ui.ctx().request_repaint();
+                    }
+                    ui.painter().rect_filled(
+                        box_rect,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(234, 113, 40, 40),
+                    );
+                    ui.painter().rect_stroke(box_rect, 0.0, Stroke::new(1.0_f32, ACCENT));
+                }
+            } else {
+                self.drag_start = None;
+            }
+        }
+
+        if let Some(dir) = navigate_to {
+            self.go_to_dir(dir);
+        }
+        action
+    }
+
+    /// Text of every column after the name.
+    fn row_values(lang: Language, row: &DisplayRow) -> [String; 7] {
+        let kind = if row.is_dir {
+            i18n::tr(lang, "File folder").to_owned()
+        } else {
+            let base = row.display_name.rsplit('/').next().unwrap_or(&row.display_name);
+            base.rsplit_once('.').map_or_else(
+                || i18n::tr(lang, "File").to_owned(),
+                |(_, ext)| i18n::trf(lang, "{} File", &[&ext.to_ascii_uppercase()]),
+            )
+        };
+        [
+            if row.is_dir { String::new() } else { fmt_bytes(row.size) },
+            row.compressed_size.map(fmt_bytes).unwrap_or_default(),
+            kind,
+            row.modified
+                .as_deref()
+                .map(|m| m.chars().take(16).collect::<String>().replace('T', " "))
+                .unwrap_or_default(),
+            row.crc32.map(|c| format!("{c:08X}")).unwrap_or_default(),
+            row.ratio.map(|r| format!("{r:.1}%")).unwrap_or_default(),
+            row.method.clone().unwrap_or_default(),
+        ]
     }
 
     fn draw_main_ui(&mut self, ctx: &egui::Context) {
         let busy = self.shared.lock().unwrap().busy;
+        let ready = self.listing.is_some() && !busy;
+        let p = self.palette();
+        let fill = ctx.style().visuals.panel_fill;
+        // A narrow window has no room for the details panel.
+        let wide = ctx.screen_rect().width() >= 900.0;
         let has_listing = self.listing.is_some();
-        let dark = self.theme == ThemeMode::Dark;
-        let chrome_bg = if dark {
-            Color32::from_rgb(24, 24, 28)
-        } else {
-            Color32::from_rgb(246, 246, 246)
-        };
-        let border_col = if dark {
-            Color32::from_rgb(48, 50, 56)
-        } else {
-            Color32::from_rgb(212, 212, 216)
-        };
+        let mut action: Option<Action> = None;
+        mica::resize_edges(ctx);
 
-        // 1. Classic WinRAR Menu Bar
+        egui::TopBottomPanel::top("title_bar")
+            .exact_height(48.0)
+            .frame(Frame::none().fill(fill))
+            .show_separator_line(false)
+            .show(ctx, |ui| self.draw_title_bar(ui, &p));
+
         egui::TopBottomPanel::top("menu_bar")
-            .frame(Frame::none().fill(chrome_bg).inner_margin(Margin::symmetric(6.0, 2.0)))
+            .exact_height(26.0)
+            .frame(Frame::none().fill(fill).inner_margin(Margin { left: 6.0, right: 6.0, top: 2.0, bottom: 2.0 }))
+            .show_separator_line(false)
             .show(ctx, |ui| {
-                egui::menu::bar(ui, |ui| {
-                    ui.menu_button(i18n::tr(self.language, "File"), |ui| {
-                        if ui.button(i18n::tr(self.language, "Open Archive...")).clicked() {
-                            ui.close_menu();
-                            if let Some(p) = dialogs::open_archive_dialog(self.language) {
-                                self.open_archive(p);
-                            }
-                        }
-                        if ui.button(i18n::tr(self.language, "Create Archive...")).clicked() {
-                            ui.close_menu();
-                            self.show_create = true;
-                        }
-                        ui.separator();
-                        if ui.button(i18n::tr(self.language, "Exit")).clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    });
-                    ui.menu_button(i18n::tr(self.language, "Commands"), |ui| {
-                        if ui.add_enabled(has_listing && !busy, egui::Button::new(i18n::tr(self.language, "Extract Here"))).clicked() {
-                            ui.close_menu();
-                            if let Some(l) = self.listing.clone() {
-                                self.start_extract(l.archive_path, ExtractTarget::Here, Vec::new(), true);
-                            }
-                        }
-                        if ui.add_enabled(has_listing && !busy, egui::Button::new(i18n::tr(self.language, "Extract to Folder"))).clicked() {
-                            ui.close_menu();
-                            if let Some(l) = self.listing.clone() {
-                                self.start_extract(l.archive_path, ExtractTarget::ToFolder, Vec::new(), true);
-                            }
-                        }
-                        if ui.add_enabled(has_listing && !busy, egui::Button::new(i18n::tr(self.language, "Smart Extract (BandiZip-style)"))).clicked() {
-                            ui.close_menu();
-                            if let Some(l) = self.listing.clone() {
-                                let tgt = Self::smart_extract_target(&l);
-                                self.start_extract(l.archive_path, tgt, Vec::new(), true);
-                            }
-                        }
-                        if ui.add_enabled(has_listing && !busy, egui::Button::new(i18n::tr(self.language, "Extract To..."))).clicked() {
-                            ui.close_menu();
-                            if let Some(l) = self.listing.clone() {
-                                if let Some(dir) = dialogs::pick_folder_dialog(self.language, "Select Extract Folder") {
-                                    self.start_extract(l.archive_path, ExtractTarget::Custom(dir), Vec::new(), true);
-                                }
-                            }
-                        }
-                        ui.separator();
-                        if ui.add_enabled(has_listing && !busy, egui::Button::new(i18n::tr(self.language, "Test Archive"))).clicked() {
-                            ui.close_menu();
-                            if let Some(l) = self.listing.clone() {
-                                self.start_test(l.archive_path);
-                            }
-                        }
-                    });
-                    ui.menu_button(i18n::tr(self.language, "Tools"), |ui| {
-                        if ui.button(i18n::tr(self.language, "Clear Current View")).clicked() {
-                            ui.close_menu();
-                            self.listing = None;
-                            self.current_dir.clear();
-                            self.filter.clear();
-                        }
-                    });
-                    ui.menu_button(i18n::tr(self.language, "Options"), |ui| {
-                        if ui.button(i18n::tr(self.language, "Settings...")).clicked() {
-                            ui.close_menu();
-                            self.show_settings = true;
-                        }
-                        ui.separator();
-                        if ui.selectable_label(self.theme == ThemeMode::Light, i18n::tr(self.language, "Light Theme (Classic WinRAR)")).clicked() {
-                            self.theme = ThemeMode::Light;
-                            Self::save_theme(self.theme);
-                            ui.close_menu();
-                        }
-                        if ui.selectable_label(self.theme == ThemeMode::Dark, i18n::tr(self.language, "Dark Theme")).clicked() {
-                            self.theme = ThemeMode::Dark;
-                            Self::save_theme(self.theme);
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        ui.menu_button(i18n::tr(self.language, "Language:"), |ui| {
-                            for lang in i18n::Language::ALL {
-                                if ui
-                                    .selectable_label(self.language == lang, lang.label())
-                                    .clicked()
-                                {
-                                    self.language = lang;
-                                    Self::save_language(lang);
-                                    ui.close_menu();
-                                }
-                            }
-                        });
-                    });
-                    ui.menu_button(i18n::tr(self.language, "Help"), |ui| {
-                        if ui.button(i18n::tr(self.language, "GitHub Repository")).clicked() {
-                            ui.close_menu();
-                            ctx.open_url(egui::OpenUrl::new_tab("https://github.com/Sujalx77/Rustyrar"));
-                        }
-                        ui.label(RichText::new(i18n::trf(self.language, "RustyRAR v{} by Sujalx7", &[APP_VERSION])).small().weak());
-                    });
-                });
+                if let Some(a) = self.draw_menu_bar(ui, &p, busy, wide, has_listing) {
+                    action = Some(a);
+                }
             });
 
-        // 2. Classic WinRAR Big Icon Toolbar
         egui::TopBottomPanel::top("toolbar")
-            .frame(
-                Frame::none()
-                    .fill(chrome_bg)
-                    .stroke(Stroke::new(1.0_f32, border_col))
-                    .inner_margin(Margin::symmetric(8.0, 4.0)),
-            )
+            .exact_height(46.0)
+            .frame(Frame::none().fill(fill).inner_margin(Margin { left: 12.0, right: 12.0, top: 2.0, bottom: 10.0 }))
+            .show_separator_line(false)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if Self::toolbar_btn(ui, i18n::tr(self.language, "Add"), "➕", ACCENT, !busy) {
-                        self.show_create = true;
-                    }
-                    if Self::toolbar_btn(ui, i18n::tr(self.language, "Open"), "📂", Color32::from_rgb(234, 179, 8), !busy) {
-                        if let Some(p) = dialogs::open_archive_dialog(self.language) {
-                            self.open_archive(p);
-                        }
-                    }
-                    ui.separator();
-                    if Self::toolbar_btn(ui, i18n::tr(self.language, "Extract To"), "📤", Color32::from_rgb(59, 130, 246), has_listing && !busy) {
-                        if let Some(l) = self.listing.clone() {
-                            if let Some(dir) = dialogs::pick_folder_dialog(self.language, "Select Extract Folder") {
-                                self.start_extract(l.archive_path, ExtractTarget::Custom(dir), Vec::new(), true);
-                            }
-                        }
-                    }
-                    if Self::toolbar_btn(ui, i18n::tr(self.language, "Smart"), "⚡", Color32::from_rgb(34, 197, 94), has_listing && !busy) {
-                        if let Some(l) = self.listing.clone() {
-                            let tgt = Self::smart_extract_target(&l);
-                            let mode_lbl = match tgt {
-                                ExtractTarget::Here => {
-                                    i18n::tr(self.language, "Here (single root item)")
-                                }
-                                ExtractTarget::ToFolder => {
-                                    i18n::tr(self.language, "New subfolder (multiple items)")
-                                }
-                                ExtractTarget::Custom(_) => i18n::tr(self.language, "Custom"),
-                            };
-                            self.toast = Some(i18n::trf(
-                                self.language,
-                                "Smart Extract → {}",
-                                &[mode_lbl],
-                            ));
-                            self.start_extract(l.archive_path, tgt, Vec::new(), true);
-                        }
-                    }
-                    if Self::toolbar_btn(ui, i18n::tr(self.language, "Test"), "✔", Color32::from_rgb(16, 185, 129), has_listing && !busy) {
-                        if let Some(l) = self.listing.clone() {
-                            self.start_test(l.archive_path);
-                        }
-                    }
-                    ui.separator();
-                    if Self::toolbar_btn(ui, i18n::tr(self.language, "Find"), "🔍", Color32::from_rgb(96, 165, 250), has_listing) {
-                        // Focus stays on filter box in address bar
-                        self.toast = Some(i18n::tr(self.language, "Type in the Filter box on the right to search entries.").to_owned());
-                    }
-                    if Self::toolbar_btn(ui, i18n::tr(self.language, "Info"), "ℹ", Color32::from_rgb(56, 189, 248), true) {
-                        self.show_settings = true;
-                    }
-                    #[cfg(not(windows))]
-                    let set_lbl = i18n::tr(self.language, "Settings");
-                    #[cfg(windows)]
-                    let set_lbl = if self.update_available_dot {
-                        i18n::tr(self.language, "Settings*")
-                    } else {
-                        i18n::tr(self.language, "Settings")
-                    };
-                    if Self::toolbar_btn(ui, set_lbl, "⚙", Color32::from_rgb(156, 163, 175), true) {
-                        self.show_settings = true;
-                    }
-                });
+                if let Some(a) = self.draw_toolbar(ui, &p, busy, wide) {
+                    action = Some(a);
+                }
             });
 
-        // 3. Classic Address Bar Row
-        egui::TopBottomPanel::top("addr_bar")
-            .frame(
-                Frame::none()
-                    .fill(chrome_bg)
-                    .stroke(Stroke::new(1.0_f32, border_col))
-                    .inner_margin(Margin::symmetric(8.0, 4.0)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if let Some(tex) = &self.logo_tex {
-                        ui.image((tex.id(), Vec2::splat(20.0)));
-                    }
-                    let filter_w = 190.0;
-                    if let Some(listing) = self.listing.as_ref() {
-                        let can_up = !self.current_dir.is_empty();
-                        if ui
-                            .add_enabled(can_up, egui::Button::new("⬆"))
-                            .clicked()
-                        {
-                            self.current_dir = parent_dir(&self.current_dir);
-                        }
-                        let archive_name = listing
-                            .archive_path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| listing.archive_path.to_string_lossy().into_owned());
-                        let crumbs_w = (ui.available_width() - filter_w - 18.0).max(120.0);
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(crumbs_w, 22.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                ScrollArea::horizontal()
-                                    .id_salt("addr_breadcrumbs")
-                                    .show(ui, |ui| {
-                                        let is_root = self.current_dir.is_empty();
-                                        let root_label = if is_root {
-                                            RichText::new(&archive_name).strong()
-                                        } else {
-                                            RichText::new(&archive_name)
-                                        };
-                                        if ui
-                                            .selectable_label(is_root, root_label)
-                                            .clicked()
-                                        {
-                                            self.current_dir.clear();
-                                        }
-                                        if !self.current_dir.is_empty() {
-                                            let parts: Vec<String> = self
-                                                .current_dir
-                                                .split('/')
-                                                .filter(|s| !s.is_empty())
-                                                .map(ToOwned::to_owned)
-                                                .collect();
-                                            let mut acc = String::new();
-                                            for (i, part) in parts.iter().enumerate() {
-                                                if !acc.is_empty() {
-                                                    acc.push('/');
-                                                }
-                                                acc.push_str(part);
-                                                let target = acc.clone();
-                                                let is_last = i + 1 == parts.len();
-                                                ui.label(RichText::new("›").weak());
-                                                let txt = if is_last {
-                                                    RichText::new(part).strong()
-                                                } else {
-                                                    RichText::new(part)
-                                                };
-                                                if ui
-                                                    .selectable_label(is_last, txt)
-                                                    .clicked()
-                                                {
-                                                    self.current_dir = target;
-                                                }
-                                            }
-                                        }
-                                    });
-                            },
-                        );
-                    } else {
-                        let mut path_txt = i18n::tr(self.language, "Drop an archive here or click Open...").to_owned();
-                        let addr_w = (ui.available_width() - filter_w - 22.0).max(160.0);
-                        ui.add_enabled(
-                            false,
-                            egui::TextEdit::singleline(&mut path_txt).desired_width(addr_w),
-                        );
-                    }
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.filter)
-                            .desired_width(filter_w)
-                            .hint_text(i18n::tr(self.language, "Filter entries...")),
-                    );
-                });
-            });
-
-        // 4. Classic Bottom Status Bar
         egui::TopBottomPanel::bottom("status_bar")
-            .frame(
-                Frame::none()
-                    .fill(chrome_bg)
-                    .stroke(Stroke::new(1.0_f32, border_col))
-                    .inner_margin(Margin::symmetric(10.0, 4.0)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if busy {
-                        let (pct, cur_file) = {
-                            let s = self.shared.lock().unwrap();
-                            (s.progress_pct, s.current_file.clone())
-                        };
-                        let frac = (pct / 100.0).clamp(0.0, 1.0);
-                        ui.add(egui::ProgressBar::new(frac).desired_width(220.0).fill(ACCENT));
-                        ui.label(RichText::new(format!("{:.0}%", frac * 100.0)).monospace());
-                        ui.label(cur_file);
-                        if ui.button(i18n::tr(self.language, "Cancel")).clicked() {
-                            self.cancel.cancel();
-                        }
-                        ctx.request_repaint_after(std::time::Duration::from_millis(60));
-                    } else if let Some(err) = &self.last_error {
-                        ui.label(RichText::new(err).color(Color32::from_rgb(248, 113, 113)).small());
-                    } else if let Some(msg) = &self.toast {
-                        ui.label(RichText::new(msg).color(Color32::from_rgb(34, 197, 94)).small());
-                    } else if let Some(l) = &self.listing {
-                        ui.label(
-                            RichText::new(i18n::trf(
-                                self.language,
-                                "Total {} folders and {} files  •  {} unpacked ({} packed, {})",
-                                &[
-                                    &l.folder_count.to_string(),
-                                    &l.entry_count.to_string(),
-                                    &fmt_bytes(l.total_uncompressed),
-                                    &fmt_bytes(l.archive_size),
-                                    l.format_label.as_str(),
-                                ],
-                            ))
-                            .small(),
-                        );
-                    } else {
-                        ui.label(
-                            RichText::new(i18n::trf(self.language, "RustyRAR v{}  •  ZIP / RAR / 7Z / TAR / ZST  •  Zero WebView2", &[APP_VERSION]))
-                                .small()
-                                .weak(),
-                        );
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(i18n::tr(self.language, "Made by Sujal🌸")).small().weak());
-                    });
-                });
-            });
+            .exact_height(34.0)
+            .frame(Frame::none().fill(fill).inner_margin(Margin::symmetric(18.0, 0.0)))
+            .show_separator_line(false)
+            .show(ctx, |ui| self.draw_status_bar(ui, &p, busy));
 
-        // Handle drag-and-drop archive opening
+        // Handle drag-and-drop archive opening. Files coming from our own drag-out
+        // temp folder are ignored, so an in-app drop does not try to open the
+        // extracted files as an archive.
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -1597,506 +3296,1504 @@ impl RustyRarApp {
                 .filter_map(|f| f.path.clone())
                 .collect()
         });
+        let drag_temp_root = std::env::temp_dir().join("RustyRAR").join("drag");
         if let Some(first) = dropped.first() {
-            self.open_archive(first.clone());
+            let is_own_drag = first.starts_with(&drag_temp_root) || self.drag_out_active;
+            if !is_own_drag {
+                // Read the dropped archive in a background thread, then extract it into its
+                // own folder. The window keeps drawing and the progress box shows the work.
+                self.open_archive_with(first.clone(), true);
+            }
         }
 
-        // 5. Classic Tight File List Table
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some(listing) = self.listing.clone() {
-                let filter_lower = self.filter.trim().to_lowercase();
-                let show_up = filter_lower.is_empty() && !self.current_dir.is_empty();
-                let rows = build_dir_view(&listing.entries, &self.current_dir, &filter_lower);
-                let mut navigate_to: Option<String> = None;
+        // Taken out while drawing, so it is not cloned on every frame.
+        let listing = self.listing.take();
+        let card = Frame::none()
+            .fill(p.card)
+            .stroke(Stroke::new(1.0_f32, p.line))
+            .rounding(Rounding::same(8.0));
 
-                if show_up
-                    && !ctx.wants_keyboard_input()
-                    && ctx.input(|i| i.key_pressed(egui::Key::Backspace))
-                {
-                    navigate_to = Some(parent_dir(&self.current_dir));
-                }
-
-                let folder_color = if self.theme == ThemeMode::Dark {
-                    Color32::from_rgb(245, 190, 65)
-                } else {
-                    Color32::from_rgb(190, 130, 15)
-                };
-
-                ScrollArea::both()
-                    .id_salt(("entries_scroll", &self.current_dir))
-                    .auto_shrink([false; 2])
-                    .show(ui, |ui| {
-                    egui::Grid::new(("entries_grid", &self.current_dir))
-                        .num_columns(7)
-                        .striped(true)
-                        .spacing([18.0, 3.0])
-                        .min_col_width(68.0)
-                        .show(ui, |ui| {
-                            ui.strong(i18n::tr(self.language, "Name"));
-                            ui.strong(i18n::tr(self.language, "Size"));
-                            ui.strong(i18n::tr(self.language, "Type"));
-                            ui.strong(i18n::tr(self.language, "Packed"));
-                            ui.strong(i18n::tr(self.language, "Ratio"));
-                            ui.strong(i18n::tr(self.language, "Modified"));
-                            ui.strong(i18n::tr(self.language, "Method"));
-                            ui.end_row();
-
-                            if show_up {
-                                let up_resp = ui
-                                    .add(
-                                        egui::Label::new(
-                                            RichText::new("📁 ..").color(folder_color).strong(),
-                                        )
-                                        .selectable(false)
-                                        .sense(egui::Sense::click()),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                if up_resp.double_clicked() {
-                                    navigate_to = Some(parent_dir(&self.current_dir));
-                                }
-                                ui.label("");
-                                ui.label("");
-                                ui.label("");
-                                ui.label("");
-                                ui.label("");
-                                ui.label("");
-                                ui.end_row();
-                            }
-
-                            for row in rows.iter().take(3000) {
-                                let lock = if row.encrypted { " 🔒" } else { "" };
-                                if row.is_dir {
-                                    let label_txt = format!("📁 {}{lock}", row.display_name);
-                                    let resp = ui
-                                        .add(
-                                            egui::Label::new(
-                                                RichText::new(label_txt).color(folder_color),
-                                            )
-                                            .selectable(false)
-                                            .sense(egui::Sense::click()),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                    if resp.double_clicked() {
-                                        navigate_to = Some(row.full_path.clone());
-                                    }
-                                } else {
-                                    ui.add(
-                                        egui::Label::new(format!("📄 {}{lock}", row.display_name))
-                                            .selectable(false),
-                                    );
-                                }
-                                ui.label(if row.is_dir {
-                                    "".into()
-                                } else {
-                                    fmt_bytes(row.size)
-                                });
-                                let ext_type = if row.is_dir {
-                                    i18n::tr(self.language, "File folder").to_owned()
-                                } else {
-                                    let base = row
-                                        .display_name
-                                        .rsplit('/')
-                                        .next()
-                                        .unwrap_or(&row.display_name);
-                                    base.rsplit_once('.')
-                                        .map(|(_, ext)| {
-                                            i18n::trf(
-                                                self.language,
-                                                "{} File",
-                                                &[&ext.to_ascii_uppercase()],
-                                            )
-                                        })
-                                        .unwrap_or_else(|| i18n::tr(self.language, "File").to_owned())
-                                };
-                                ui.label(ext_type);
-                                ui.label(
-                                    row.compressed_size
-                                        .map(fmt_bytes)
-                                        .unwrap_or_else(|| "".into()),
-                                );
-                                ui.label(
-                                    row.ratio
-                                        .map(|r| format!("{r:.1}%"))
-                                        .unwrap_or_else(|| "".into()),
-                                );
-                                ui.label(
-                                    row.modified
-                                        .as_deref()
-                                        .map(|m| m.chars().take(16).collect::<String>().replace('T', " "))
-                                        .unwrap_or_else(|| "".into()),
-                                );
-                                ui.label(row.method.as_deref().unwrap_or(""));
-                                ui.end_row();
-                            }
-                        });
-                });
-
-                if let Some(next_dir) = navigate_to {
-                    self.current_dir = next_dir;
-                }
-            } else {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(120.0);
-                    if let Some(tex) = &self.logo_tex {
-                        ui.image((tex.id(), Vec2::splat(96.0)));
-                    }
-                    ui.add_space(14.0);
-                    ui.heading(RichText::new(i18n::tr(self.language, "Drop an archive here to open")).size(22.0).strong());
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(i18n::tr(self.language, "Supports ZIP, RAR (extract), 7Z, TAR, TAR.GZ, TAR.ZST, GZ, and ZST"))
-                            .weak(),
-                    );
-                    ui.add_space(18.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(ui.available_width() / 2.0 - 115.0);
-                        if ui.button(i18n::tr(self.language, "Open Archive")).clicked() {
-                            if let Some(p) = dialogs::open_archive_dialog(self.language) {
-                                self.open_archive(p);
-                            }
-                        }
-                        if ui.button(i18n::tr(self.language, "Create Archive")).clicked() {
-                            self.show_create = true;
+        if let Some(l) = listing.as_ref().filter(|_| self.show_details && wide) {
+            egui::SidePanel::right("details")
+                .exact_width(300.0)
+                .resizable(false)
+                .frame(Frame::none().fill(fill).inner_margin(Margin { left: 0.0, right: 12.0, top: 0.0, bottom: 0.0 }))
+                .show_separator_line(false)
+                .show(ctx, |ui| {
+                    card.inner_margin(Margin::same(20.0)).show(ui, |ui| {
+                        ui.set_min_size(ui.available_size());
+                        if let Some(a) = self.draw_details(ui, &p, l, ready) {
+                            action = Some(a);
                         }
                     });
                 });
+        }
+
+        egui::CentralPanel::default()
+            .frame(Frame::none().fill(fill).inner_margin(Margin::symmetric(12.0, 0.0)))
+            .show(ctx, |ui| {
+                if let Some(l) = &listing {
+                    card.show(ui, |ui| {
+                        ui.set_min_size(ui.available_size());
+                        if let Some(a) = self.draw_entries(ui, &p, l, ready) {
+                            action = Some(a);
+                        }
+                    });
+                } else if let Some(a) = self.draw_welcome(ui, &p, busy) {
+                    action = Some(a);
+                }
+            });
+        self.listing = listing;
+        mica::outline(ctx, &p, self.backdrop);
+        if let Some(a) = action {
+            self.run_action(ctx, a);
+        }
+
+        if self.password_prompt.is_some() {
+            self.password_dialog(ctx, &p);
+        }
+        if self.show_create {
+            self.create_dialog(ctx, &p, busy);
+        }
+        if self.show_extract {
+            self.extract_dialog(ctx, &p, busy);
+        }
+        if self.show_settings {
+            self.settings_dialog(ctx, &p);
+        }
+        if self.space_prompt.is_some() {
+            self.space_dialog(ctx, &p);
+        }
+        if self.large_extract_prompt.is_some() {
+            self.large_extract_dialog(ctx, &p);
+        }
+        if self.zip_bomb_prompt.is_some() {
+            self.zip_bomb_dialog(ctx, &p);
+        }
+        if self.overwrite_prompt.is_some() {
+            self.overwrite_dialog(ctx, &p);
+        }
+        self.draw_progress_overlay(ctx, &p);
+    }
+
+    /// Clear message with the space an extract needs, shown before it starts.
+    fn space_dialog(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(sp) = self.space_prompt.clone() else {
+            return;
+        };
+        let lang = self.language;
+        let owner = self.backdrop;
+        let title = i18n::tr(lang, "Not enough free space");
+        let mut done = false;
+        let mut go = false;
+        let open = mica::dialog(ctx, p, lang, owner, "space_dialog", title, vec2(580.0, 250.0), |ui| {
+            let line = i18n::trf(
+                lang,
+                "This extract needs {} of free space.",
+                &[&fmt_bytes(sp.needed)],
+            );
+            ui.label(RichText::new(line).size(14.0).color(p.text));
+            let line = i18n::trf(
+                lang,
+                "Free space in {}: {}",
+                &[&sp.dir.display().to_string(), &fmt_bytes(sp.free)],
+            );
+            ui.label(RichText::new(line).size(13.0).color(p.sub));
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(i18n::tr(lang, "Free some space, or choose another folder."))
+                    .size(13.0)
+                    .color(p.sub),
+            );
+            mica::dialog_footer(ui, p, |ui| {
+                done |= mica::button(ui, p, i18n::tr(lang, "Cancel"), None, Kind::Normal, true, 112.0)
+                    .clicked();
+                go |= mica::button(
+                    ui,
+                    p,
+                    i18n::tr(lang, "Extract anyway"),
+                    None,
+                    Kind::Primary,
+                    true,
+                    160.0,
+                )
+                .clicked();
+            });
+        });
+        if go {
+            self.space_prompt = None;
+            self.begin_extract_or_ask(sp.archive, sp.target, sp.entries, sp.overwrite);
+            return;
+        }
+        if !open || done {
+            self.space_prompt = None;
+        }
+    }
+
+    /// Confirmation for an extract larger than 10 GB, for safety.
+    fn large_extract_dialog(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(lp) = self.large_extract_prompt.clone() else {
+            return;
+        };
+        let lang = self.language;
+        let owner = self.backdrop;
+        let title = i18n::tr(lang, "Large extract");
+        let mut done = false;
+        let mut go = false;
+        let open = mica::dialog(ctx, p, lang, owner, "large_extract_dialog", title, vec2(520.0, 210.0), |ui| {
+            let line = i18n::trf(
+                lang,
+                "This extract is larger than 10 GB ({}).",
+                &[&fmt_bytes(lp.needed)],
+            );
+            ui.label(RichText::new(line).size(14.0).color(p.text));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(i18n::tr(lang, "It may take a long time and a lot of disk space. Continue?"))
+                    .size(13.0)
+                    .color(p.sub),
+            );
+            mica::dialog_footer(ui, p, |ui| {
+                done |= mica::button(ui, p, i18n::tr(lang, "Cancel"), None, Kind::Normal, true, 112.0)
+                    .clicked();
+                go |= mica::button(
+                    ui,
+                    p,
+                    i18n::tr(lang, "Extract anyway"),
+                    None,
+                    Kind::Primary,
+                    true,
+                    160.0,
+                )
+                .clicked();
+            });
+        });
+        if go {
+            self.large_extract_prompt = None;
+            self.start_extract_inner(lp.archive, lp.target, lp.entries, lp.overwrite, false);
+            return;
+        }
+        if !open || done {
+            self.large_extract_prompt = None;
+        }
+    }
+
+    /// Confirmation when an archive looks like a zip bomb.
+    fn zip_bomb_dialog(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(zp) = self.zip_bomb_prompt.clone() else {
+            return;
+        };
+        let lang = self.language;
+        let owner = self.backdrop;
+        let title = i18n::tr(lang, "Possible zip bomb");
+        let mut done = false;
+        let mut go = false;
+        let open = mica::dialog(ctx, p, lang, owner, "zip_bomb_dialog", title, vec2(520.0, 210.0), |ui| {
+            let line = i18n::trf(
+                lang,
+                "This archive has a very high compression ratio ({}:1).",
+                &[&zp.ratio.to_string()],
+            );
+            ui.label(RichText::new(line).size(14.0).color(p.text));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(i18n::tr(lang, "It may expand to a huge size and fill the disk. Continue?"))
+                    .size(13.0)
+                    .color(p.sub),
+            );
+            mica::dialog_footer(ui, p, |ui| {
+                done |= mica::button(ui, p, i18n::tr(lang, "Cancel"), None, Kind::Normal, true, 112.0)
+                    .clicked();
+                go |= mica::button(
+                    ui,
+                    p,
+                    i18n::tr(lang, "Extract anyway"),
+                    None,
+                    Kind::Primary,
+                    true,
+                    160.0,
+                )
+                .clicked();
+            });
+        });
+        if go {
+            self.zip_bomb_prompt = None;
+            self.start_extract_inner(zp.archive, zp.target, zp.entries, zp.overwrite, false);
+            return;
+        }
+        if !open || done {
+            self.zip_bomb_prompt = None;
+        }
+    }
+
+    /// Asks before existing files at the destination are replaced.
+    fn overwrite_dialog(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(op) = self.overwrite_prompt.clone() else {
+            return;
+        };
+        let lang = self.language;
+        let owner = self.backdrop;
+        let title = i18n::tr(lang, "Files already exist");
+        let mut done = false;
+        let mut replace = false;
+        let mut keep = false;
+        let open = mica::dialog(
+            ctx,
+            p,
+            lang,
+            owner,
+            "overwrite_dialog",
+            title,
+            vec2(560.0, 300.0),
+            |ui| {
+                let line = i18n::trf(
+                    lang,
+                    "{} files in the archive already exist in the destination folder.",
+                    &[&op.conflicts.to_string()],
+                );
+                ui.label(RichText::new(line).size(14.0).color(p.text));
+                ui.add_space(4.0);
+                ScrollArea::vertical().max_height(90.0).show(ui, |ui| {
+                    for name in &op.sample {
+                        ui.label(RichText::new(name).size(12.0).color(p.sub));
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(i18n::tr(lang, "Replace them, or keep the existing files?"))
+                        .size(13.0)
+                        .color(p.sub),
+                );
+                mica::dialog_footer(ui, p, |ui| {
+                    done |= mica::button(ui, p, i18n::tr(lang, "Cancel"), None, Kind::Normal, true, 112.0)
+                        .clicked();
+                    keep |= mica::button(
+                        ui,
+                        p,
+                        i18n::tr(lang, "Keep existing"),
+                        None,
+                        Kind::Normal,
+                        true,
+                        132.0,
+                    )
+                    .clicked();
+                    replace |= mica::button(
+                        ui,
+                        p,
+                        i18n::tr(lang, "Replace all"),
+                        None,
+                        Kind::Primary,
+                        true,
+                        132.0,
+                    )
+                    .clicked();
+                });
+            },
+        );
+        if replace {
+            self.overwrite_prompt = None;
+            self.begin_extract(op.archive, op.target, op.entries, true);
+            return;
+        }
+        if keep {
+            self.overwrite_prompt = None;
+            self.begin_extract(op.archive, op.target, op.entries, false);
+            return;
+        }
+        if !open || done {
+            self.overwrite_prompt = None;
+        }
+    }
+
+    /// A small centered box that shows progress for every long job in the main window.
+    fn draw_progress_overlay(&mut self, ctx: &egui::Context, p: &Palette) {
+        let (busy, pct, cur, status, archive_name, target_name, files_done, files_total, bytes_done, bytes_total, speed, eta, elapsed) = {
+            let s = self.shared.lock().unwrap();
+            (
+                s.busy,
+                s.progress_pct,
+                s.current_file.clone(),
+                s.status.clone(),
+                s.archive_name.clone(),
+                s.target_name.clone(),
+                s.files_done,
+                s.files_total,
+                s.bytes_done,
+                s.bytes_total,
+                s.speed_mb_s,
+                s.eta_ms,
+                s.elapsed_ms,
+            )
+        };
+        if !busy || self.password_prompt.is_some() {
+            return;
+        }
+        let lang = self.language;
+        let paused = self.cancel.is_paused();
+        let frac = (pct / 100.0).clamp(0.0, 1.0);
+        // WinRAR-style progress window: resizable, with archive/target lines and a stats block.
+        let title = i18n::tr(lang, if paused { "Paused" } else { "Working..." }).to_owned();
+        egui::Window::new(title.clone())
+            .id(Id::new("progress_overlay"))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .resizable(true)
+            .collapsible(false)
+            .title_bar(true)
+            .default_width(460.0)
+            .min_width(360.0)
+            .show(ctx, |ui| {
+                ui.add_space(2.0);
+                if !archive_name.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(i18n::tr(lang, "Archive:")).size(12.0).color(p.sub));
+                        ui.label(RichText::new(&archive_name).size(12.0).color(p.text));
+                    });
+                }
+                if !target_name.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(i18n::tr(lang, "Target:")).size(12.0).color(p.sub));
+                        ui.label(RichText::new(&target_name).size(12.0).color(p.text));
+                    });
+                }
+                ui.add_space(6.0);
+                let line = if !cur.is_empty() { cur.as_str() } else { status.as_str() };
+                ui.label(RichText::new(line).size(12.0).color(p.sub).strong());
+                let pct_text = format!("{:.0}%", frac * 100.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&pct_text).size(12.0).color(p.text));
+                    progress_bar(ui, p, ui.available_width(), frac, ACCENT);
+                });
+                ui.add_space(6.0);
+                // Stats block.
+                let mut stats = Vec::new();
+                if files_total > 0 {
+                    stats.push(format!("Files: {} / {}", files_done, files_total));
+                }
+                if bytes_total > 0 {
+                    stats.push(format!("Size: {} / {}", fmt_bytes(bytes_done), fmt_bytes(bytes_total)));
+                }
+                if speed > 0.0 {
+                    stats.push(format!("Speed: {:.1} MB/s", speed));
+                }
+                if let Some(ms) = eta {
+                    stats.push(format!("Time left: {}", fmt_clock(ms)));
+                }
+                if elapsed > 0 {
+                    stats.push(format!("Elapsed: {:.1}s", elapsed as f64 / 1000.0));
+                }
+                for s in &stats {
+                    ui.label(RichText::new(s).size(12.0).color(p.sub));
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if mica::button(
+                        ui,
+                        p,
+                        i18n::tr(lang, if paused { "Resume" } else { "Pause" }),
+                        None,
+                        Kind::Normal,
+                        true,
+                        100.0,
+                    )
+                    .clicked()
+                    {
+                        self.cancel.set_paused(!paused);
+                    }
+                    if mica::button(ui, p, i18n::tr(lang, "Background"), None, Kind::Normal, true, 100.0).clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+                    if mica::button(ui, p, i18n::tr(lang, "Cancel"), None, Kind::Normal, true, 100.0).clicked() {
+                        self.cancel.cancel();
+                    }
+                });
+            });
+        ctx.request_repaint_after(std::time::Duration::from_millis(80));
+    }
+
+    /// Logo, filter box and window buttons.
+    fn draw_title_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let lang = self.language;
+        let rect = ui.max_rect();
+        if mica::CUSTOM_FRAME {
+            mica::drag_zone(ui, rect, true);
+        }
+        if let Some(tex) = &self.logo_tex {
+            let logo = Rect::from_center_size(rect.left_center() + vec2(26.0, 0.0), Vec2::splat(20.0));
+            egui::Image::new((tex.id(), logo.size())).paint_at(ui, logo);
+        }
+        let name = Rect::from_min_size(rect.min + vec2(46.0, 0.0), vec2(110.0, rect.height()));
+        mica::text_in(ui, name, APP_TITLE, FontId::proportional(13.0), p.text, Align2::LEFT_CENTER);
+
+        let width = (rect.width() - 340.0).clamp(160.0, 400.0);
+        let search = Rect::from_center_size(rect.center(), vec2(width, 32.0));
+        let filter_id = Id::new(FILTER_ID);
+        let focused = ui.memory(|m| m.has_focus(filter_id));
+        let border = if focused { ACCENT } else { p.line };
+        ui.painter().rect(search, Rounding::same(6.0), p.button, Stroke::new(1.0_f32, border));
+        mica::icon(ui.painter(), search.left_center() + vec2(18.0, 0.0), 14.0, Icon::Find, p.sub);
+        let inner = Rect::from_min_max(search.min + vec2(34.0, 0.0), search.max - vec2(8.0, 0.0));
+        if self.listing.is_some() {
+            ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center))).add(
+                egui::TextEdit::singleline(&mut self.filter)
+                    .id(filter_id)
+                    .frame(false)
+                    .hint_text(RichText::new(i18n::tr(lang, "Filter entries...")).color(p.sub))
+                    .desired_width(inner.width()),
+            );
+        } else {
+            let hint = i18n::tr(lang, "Drop an archive here or click Open...");
+            mica::text_in(ui, inner, hint, FontId::proportional(13.0), p.sub, Align2::LEFT_CENTER);
+        }
+        mica::caption_buttons(ui, p, lang, mica::MAIN_CAPTION);
+    }
+
+    fn draw_menu_bar(&mut self, ui: &mut egui::Ui, p: &Palette, busy: bool, wide: bool, has_listing: bool) -> Option<Action> {
+        let lang = self.language;
+        let ready = has_listing && !busy;
+        let mut action = None;
+        egui::menu::bar(ui, |ui| {
+            ui.menu_button(i18n::tr(lang, "File"), |ui| {
+                if ui.button(i18n::tr(lang, "Open...")).clicked() { action = Some(Action::Open); ui.close_menu(); }
+                if ui.button(i18n::tr(lang, "Add to Archive...")).clicked() { action = Some(Action::Add); ui.close_menu(); }
+                ui.separator();
+                if ui.add_enabled(ready, egui::Button::new(i18n::tr(lang, "Extract To..."))).clicked() {
+                    action = Some(Action::ExtractTo); ui.close_menu();
+                }
+                if ui.add_enabled(ready, egui::Button::new(i18n::tr(lang, "Test Archive"))).clicked() {
+                    action = Some(Action::Test); ui.close_menu();
+                }
+                ui.separator();
+                if ui.button(i18n::tr(lang, "Exit")).clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    ui.close_menu();
+                }
+            });
+            ui.menu_button(i18n::tr(lang, "Commands"), |ui| {
+                if ui.add_enabled(ready, egui::Button::new(i18n::tr(lang, "Extract Here"))).clicked() {
+                    action = Some(Action::ExtractHere); ui.close_menu();
+                }
+                if ui.add_enabled(ready, egui::Button::new(i18n::tr(lang, "Extract to Folder"))).clicked() {
+                    action = Some(Action::ExtractFolder); ui.close_menu();
+                }
+                if ui.add_enabled(ready, egui::Button::new(i18n::tr(lang, "Smart Extract"))).clicked() {
+                    action = Some(Action::Smart); ui.close_menu();
+                }
+                ui.separator();
+                if ui.add_enabled(ready, egui::Button::new(i18n::tr(lang, "Clear Current View"))).clicked() {
+                    action = Some(Action::ClearView); ui.close_menu();
+                }
+            });
+            ui.menu_button(i18n::tr(lang, "Tools"), |ui| {
+                if ui.add_enabled(has_listing, egui::Button::new(i18n::tr(lang, "Find"))).clicked() {
+                    action = Some(Action::Find); ui.close_menu();
+                }
+                if ui.add_enabled(has_listing, egui::Button::new(i18n::tr(lang, "Info"))).clicked() {
+                    action = Some(Action::Info); ui.close_menu();
+                }
+                ui.separator();
+                if ui.add_enabled(ready, egui::Button::new(i18n::tr(lang, "Save UTF-8 Copy"))).clicked() {
+                    action = Some(Action::SaveUtf8Copy); ui.close_menu();
+                }
+            });
+            ui.menu_button(i18n::tr(lang, "Options"), |ui| {
+                ui.menu_button(i18n::tr(lang, "Theme"), |ui| {
+                    for (theme, label) in ThemeMode::ALL {
+                        if ui.selectable_label(self.theme == theme, i18n::tr(lang, label)).clicked() {
+                            self.set_theme(theme);
+                            ui.close_menu();
+                        }
+                    }
+                });
+                ui.separator();
+                if ui.button(i18n::tr(lang, "Settings")).clicked() {
+                    action = Some(Action::Settings); ui.close_menu();
+                }
+                ui.separator();
+                if ui.button(i18n::tr(lang, "GitHub Repository")).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(GITHUB_URL));
+                    ui.close_menu();
+                }
+            });
+            ui.menu_button(i18n::tr(lang, "Help"), |ui| {
+                let about = i18n::trf(lang, "RustyRAR v{} by Sujalx7", &[APP_VERSION]);
+                ui.label(RichText::new(about).small().color(p.sub));
+            });
+        });
+        let _ = (busy, wide);
+        action
+    }
+
+    fn draw_toolbar(&mut self, ui: &mut egui::Ui, p: &Palette, busy: bool, wide: bool) -> Option<Action> {
+        let lang = self.language;
+        let has_listing = self.listing.is_some();
+        let ready = has_listing && !busy;
+        #[cfg(windows)]
+        let settings = if self.update_available_dot { "Settings*" } else { "Settings" };
+        #[cfg(not(windows))]
+        let settings = "Settings";
+        let groups: [&[(&str, Icon, Action, bool)]; 3] = [
+            &[("Add", Icon::Add, Action::Add, !busy), ("Open", Icon::Open, Action::Open, !busy)],
+            &[
+                ("Extract To", Icon::ExtractTo, Action::ExtractTo, ready),
+                ("Smart", Icon::Smart, Action::Smart, ready),
+                ("Test", Icon::Check, Action::Test, ready),
+            ],
+            &[
+                ("Find", Icon::Find, Action::Find, has_listing),
+                ("Info", Icon::Info, Action::Info, has_listing && wide),
+                (settings, Icon::Settings, Action::Settings, true),
+            ],
+        ];
+        // Some languages need more room than others: without it, only the icons are shown.
+        const GAP: f32 = 2.0;
+        const DIVIDER: f32 = 13.0;
+        const MORE: f32 = 38.0;
+        let full: f32 = groups
+            .iter()
+            .flat_map(|g| g.iter())
+            .map(|(label, ..)| {
+                let text = i18n::tr(lang, label).to_owned();
+                let galley = ui.painter().layout_no_wrap(text, FontId::proportional(14.0), p.text);
+                galley.size().x + 24.0 + mica::SUBTLE_PAD * 2.0 + GAP
+            })
+            .sum();
+        let labels = full + 2.0 * (DIVIDER + GAP) + MORE <= ui.available_width();
+
+        let mut action = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = GAP;
+            for (i, group) in groups.iter().enumerate() {
+                if i > 0 {
+                    let (r, _) = ui.allocate_exact_size(vec2(DIVIDER, 34.0), Sense::hover());
+                    ui.painter().vline(r.center().x, r.shrink(8.0).y_range(), Stroke::new(1.0_f32, p.line));
+                }
+                for (label, icon, act, enabled) in *group {
+                    let name = i18n::tr(lang, label);
+                    let text = if labels { name } else { "" };
+                    let mut b = mica::named_button(ui, p, text, Some(*icon), Kind::Subtle, *enabled, 0.0, name);
+                    if *label == "Smart" {
+                        b = b.on_hover_text(i18n::tr(lang, "Smart Extract (BandiZip-style)"));
+                    } else if !labels {
+                        b = b.on_hover_text(name);
+                    }
+                    if b.clicked() {
+                        action = Some(*act);
+                    }
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let options = i18n::tr(lang, "Options");
+                let more = mica::named_button(ui, p, "", Some(Icon::More), Kind::Subtle, true, MORE, options);
+                let id = Id::new("more_options");
+                if more.clicked() {
+                    ui.memory_mut(|m| m.toggle_popup(id));
+                }
+                egui::popup::popup_below_widget(
+                    ui,
+                    id,
+                    &more,
+                    egui::popup::PopupCloseBehavior::CloseOnClick,
+                    |ui| {
+                        ui.set_min_width(230.0);
+                        for (label, act) in [
+                            ("Extract Here", Action::ExtractHere),
+                            ("Extract to Folder", Action::ExtractFolder),
+                            ("Clear Current View", Action::ClearView),
+                        ] {
+                            let item = egui::SelectableLabel::new(false, i18n::tr(lang, label));
+                            if ui.add_enabled(ready, item).clicked() {
+                                action = Some(act);
+                            }
+                        }
+                        ui.separator();
+                        for (theme, label) in ThemeMode::ALL {
+                            if ui.selectable_label(self.theme == theme, i18n::tr(lang, label)).clicked() {
+                                self.set_theme(theme);
+                            }
+                        }
+                        ui.separator();
+                        if ui.selectable_label(false, i18n::tr(lang, "GitHub Repository")).clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(GITHUB_URL));
+                        }
+                        if ui.selectable_label(false, i18n::tr(lang, "Exit")).clicked() {
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        let about = i18n::trf(lang, "RustyRAR v{} by Sujalx7", &[APP_VERSION]);
+                        ui.label(RichText::new(about).small().color(p.sub));
+                    },
+                );
+            });
+        });
+        action
+    }
+
+    /// Progress, errors, messages and totals.
+    fn draw_status_bar(&mut self, ui: &mut egui::Ui, p: &Palette, busy: bool) {
+        let lang = self.language;
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(RichText::new(i18n::tr(lang, "Made by Sujal🌸")).small().color(p.sub));
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                if busy {
+                    let (pct, cur_file) = {
+                        let s = self.shared.lock().unwrap();
+                        (s.progress_pct, s.current_file.clone())
+                    };
+                    let frac = (pct / 100.0).clamp(0.0, 1.0);
+                    progress_bar(ui, p, 220.0, frac, ACCENT);
+                    ui.label(RichText::new(format!("{:.0}%", frac * 100.0)).size(13.0));
+                    if ui.small_button(i18n::tr(lang, "Cancel")).clicked() {
+                        self.cancel.cancel();
+                    }
+                    ui.add(egui::Label::new(RichText::new(cur_file).size(13.0).color(p.sub)).truncate());
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+                    return;
+                }
+                let (text, color) = if let Some(err) = &self.last_error {
+                    (err.clone(), p.error)
+                } else if let Some(msg) = &self.toast {
+                    (msg.clone(), p.ok)
+                } else if let Some(l) = &self.listing {
+                    let mut totals = i18n::trf(
+                        lang,
+                        "Total {} folders and {} files  •  {} unpacked ({} packed, {})",
+                        &[
+                            &l.folder_count.to_string(),
+                            &l.entry_count.to_string(),
+                            &fmt_bytes(l.total_uncompressed),
+                            &fmt_bytes(l.total_compressed),
+                            l.format_label.as_str(),
+                        ],
+                    );
+                    // WinRAR-style selection segment.
+                    if !self.selected.is_empty() {
+                        let (mut sel_count, mut sel_unpacked, mut sel_packed) = (0usize, 0u64, 0u64);
+                        for e in &l.entries {
+                            let norm = normalize_archive_path(&e.path);
+                            if self.selected.contains(&norm) {
+                                sel_count += 1;
+                                if !e.is_dir {
+                                    sel_unpacked += e.size;
+                                    sel_packed += e.compressed_size.unwrap_or(e.size);
+                                }
+                            }
+                        }
+                        // Folders are shown as rows but are not single archive entries;
+                        // count them too so the segment is not misleading.
+                        let folder_selected = self.selected.len().saturating_sub(sel_count);
+                        sel_count = self.selected.len();
+                        let seg = i18n::trf(
+                            lang,
+                            "  •  {} selected ({} / {})",
+                            &[
+                                &sel_count.to_string(),
+                                &fmt_bytes(sel_unpacked),
+                                &fmt_bytes(sel_packed),
+                            ],
+                        );
+                        let _ = folder_selected;
+                        totals.push_str(&seg);
+                    }
+                    (totals, p.sub)
+                } else {
+                    let key = "RustyRAR v{}  •  ZIP / RAR / 7Z / TAR / ZST  •  Zero WebView2";
+                    (i18n::trf(lang, key, &[APP_VERSION]), p.sub)
+                };
+                ui.add(egui::Label::new(RichText::new(text).size(13.0).color(color)).truncate());
+            });
+        });
+    }
+
+    /// Main area while no archive is open.
+    fn draw_welcome(&self, ui: &mut egui::Ui, p: &Palette, busy: bool) -> Option<Action> {
+        const BUTTON: f32 = 190.0;
+        let lang = self.language;
+        let mut action = None;
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() - 270.0).max(0.0) / 2.0);
+            if let Some(tex) = &self.logo_tex {
+                ui.image((tex.id(), Vec2::splat(96.0)));
+            }
+            ui.add_space(12.0);
+            let title = i18n::tr(lang, "Drop an archive here to open");
+            ui.label(RichText::new(title).font(mica::semibold(22.0)).color(p.text));
+            let formats = "Supports ZIP, RAR, 7Z, TAR, GZ, ZST, XZ, BZ2, ISO, CAB, DEB, RPM and more";
+            ui.label(RichText::new(i18n::tr(lang, formats)).color(p.sub));
+            ui.add_space(16.0);
+            let (row, _) = ui.allocate_exact_size(vec2(BUTTON * 2.0 + 8.0, 38.0), Sense::hover());
+            let mut ui = ui.new_child(
+                UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)),
+            );
+            for (label, icon, kind, act) in [
+                ("Open Archive", Icon::Open, Kind::Primary, Action::Open),
+                ("Create Archive", Icon::Add, Kind::Normal, Action::Add),
+            ] {
+                if mica::button(&mut ui, p, i18n::tr(lang, label), Some(icon), kind, !busy, BUTTON).clicked() {
+                    action = Some(act);
+                }
             }
         });
+        action
+    }
 
-        // Password prompt
-        if let Some(prompt) = &mut self.password_prompt {
-            let lang = self.language;
-            let answer = egui::Window::new(i18n::tr(lang, "Password required"))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| Self::password_form(ui, lang, prompt))
-                .and_then(|r| r.inner)
-                .flatten();
-            match answer {
-                Some(true) => {
-                    self.submit_password();
-                    ctx.request_repaint();
-                }
-                Some(false) => self.password_prompt = None,
-                None => {}
+    fn password_dialog(&mut self, ctx: &egui::Context, p: &Palette) {
+        let lang = self.language;
+        let Some(prompt) = &mut self.password_prompt else {
+            return;
+        };
+        let (mut submit, mut cancel) = (false, false);
+        let title = i18n::tr(lang, "Password required");
+        let size = vec2(440.0, 200.0);
+        let open = mica::dialog(ctx, p, lang, self.backdrop, "password_dialog", title, size, |ui| {
+            submit |= Self::password_fields(ui, p, lang, prompt);
+            mica::dialog_footer(ui, p, |ui| {
+                let no = i18n::tr(lang, "Cancel");
+                cancel |= mica::button(ui, p, no, None, Kind::Normal, true, 112.0).clicked();
+                let yes = i18n::tr(lang, "OK");
+                submit |= mica::button(ui, p, yes, None, Kind::Primary, true, 112.0).clicked();
+            });
+        });
+        if cancel || !open {
+            self.password_prompt = None;
+        } else if submit {
+            self.accept_password();
+            ctx.request_repaint();
+        }
+    }
+
+    fn rar_ready(&self) -> bool {
+        let path = self.rar_exe_path.trim();
+        !path.is_empty() && std::path::Path::new(path).is_file()
+    }
+
+    fn add_inputs(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        for path in paths {
+            if !self.create_inputs.contains(&path) {
+                self.create_inputs.push(path);
             }
         }
+    }
 
-        // Create Archive modal
-        if self.show_create {
-            let mut open = self.show_create;
-            egui::Window::new(i18n::tr(self.language, "Create Archive"))
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .default_width(480.0)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.button(i18n::tr(self.language, "Add Files")).clicked() {
-                            self.create_inputs.extend(dialogs::pick_files_dialog(self.language));
-                        }
-                        if ui.button(i18n::tr(self.language, "Add Folder")).clicked() {
-                            if let Some(d) = dialogs::pick_folder_dialog(self.language, "Select Folder to Compress") {
-                                self.create_inputs.push(d);
-                            }
-                        }
-                        if ui.button(i18n::tr(self.language, "Clear")).clicked() {
-                            self.create_inputs.clear();
-                        }
-                    });
-                    ui.add_space(6.0);
-                    Frame::none()
-                        .rounding(Rounding::same(6.0))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_gray(70)))
-                        .inner_margin(Margin::same(8.0))
-                        .show(ui, |ui| {
-                            if self.create_inputs.is_empty() {
-                                ui.label(RichText::new(i18n::tr(self.language, "No files or folders selected.")).weak());
-                            } else {
-                                ScrollArea::vertical().max_height(130.0).show(ui, |ui| {
-                                    for p in &self.create_inputs {
-                                        ui.label(p.to_string_lossy());
-                                    }
-                                });
-                            }
-                        });
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        ui.label(i18n::tr(self.language, "Format:"));
-                        for fmt in [
-                            ArchiveFormat::Zip,
-                            ArchiveFormat::SevenZ,
-                            ArchiveFormat::Rar,
-                            ArchiveFormat::TarGz,
-                            ArchiveFormat::Tar,
-                            ArchiveFormat::Zst,
-                        ] {
-                            ui.selectable_value(&mut self.create_format, fmt, fmt.label());
-                        }
-                    });
-                    let rar_ready = !self.rar_exe_path.trim().is_empty()
-                        && std::path::Path::new(self.rar_exe_path.trim()).is_file();
-                    if self.create_format == ArchiveFormat::Rar {
-                        if rar_ready {
-                            ui.label(
-                                RichText::new(i18n::trf(
-                                    self.language,
-                                    "Using external Rar.exe: {}",
-                                    &[self.rar_exe_path.trim()],
-                                ))
-                                    .small()
-                                    .color(Color32::from_rgb(89, 195, 123)),
-                            );
-                        } else {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(i18n::tr(self.language, "Creating .rar requires WinRAR's external Rar.exe."))
-                                        .small()
-                                        .color(Color32::from_rgb(245, 158, 11)),
-                                );
-                                if ui.small_button(i18n::tr(self.language, "Configure in Settings")).clicked() {
-                                    self.show_settings = true;
-                                }
-                            });
-                        }
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label(i18n::tr(self.language, "Compression:"));
-                        ui.selectable_value(&mut self.create_level, CompressionLevel::Store, i18n::tr(self.language, "Store"));
-                        ui.selectable_value(&mut self.create_level, CompressionLevel::Fast, i18n::tr(self.language, "Fast"));
-                        ui.selectable_value(&mut self.create_level, CompressionLevel::Normal, i18n::tr(self.language, "Normal"));
-                        ui.selectable_value(&mut self.create_level, CompressionLevel::Maximum, i18n::tr(self.language, "Max"));
-                    });
-                    if self.create_format.supports_encryption() || self.create_format == ArchiveFormat::Rar {
-                        ui.horizontal(|ui| {
-                            ui.label(i18n::tr(self.language, "Password (optional):"));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.create_password)
-                                    .password(true)
-                                    .desired_width(220.0),
-                            );
-                        });
-                    }
-                    ui.add_space(12.0);
-                    let can_go = !self.create_inputs.is_empty()
-                        && !busy
-                        && (self.create_format != ArchiveFormat::Rar || rar_ready);
-                    if ui
-                        .add_enabled(
-                            can_go,
-                            egui::Button::new(RichText::new(i18n::tr(self.language, "Create Archive")).color(Color32::WHITE))
-                                .fill(ACCENT),
-                        )
-                        .clicked()
-                    {
-                        let ext = self.create_format.extension();
-                        let stem = self
-                            .create_inputs
-                            .first()
-                            .and_then(|p| p.file_stem())
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "archive".into());
-                        let default_name = format!("{stem}.{ext}");
-                        if let Some(out) = dialogs::save_archive_dialog(self.language, &default_name, ext) {
-                            let pw = (!self.create_password.is_empty())
-                                .then(|| self.create_password.clone());
-                            let inputs = self.create_inputs.clone();
-                            self.start_create_direct(inputs, out, self.create_format, self.create_level, pw);
-                        }
-                    }
-                });
-            self.show_create = open;
+    fn create_dialog(&mut self, ctx: &egui::Context, p: &Palette, busy: bool) {
+        if self.create_output.trim().is_empty() && !self.create_inputs.is_empty() {
+            let ext = self.create_format.extension();
+            let stem = self.create_inputs.first().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "archive".into());
+            self.create_output = format!("{stem}.{ext}");
         }
+        let lang = self.language;
+        let owner = self.backdrop;
+        let (mut create, mut cancel) = (false, false);
+        let title = i18n::tr(lang, "Create Archive");
+        let size = vec2(580.0, 515.0);
+        let open = mica::dialog(ctx, p, lang, owner, "create_dialog", title, size, |ui| {
+            let dropped: Vec<PathBuf> =
+                ui.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+            self.add_inputs(dropped);
 
-        // Settings modal
-        if self.show_settings {
-            let mut open = self.show_settings;
-            egui::Window::new(i18n::tr(self.language, "Settings"))
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .default_width(440.0)
-                .show(ctx, |ui| {
-                    let theme_before = self.theme;
-                    ui.horizontal(|ui| {
-                        ui.label(i18n::tr(self.language, "Color theme:"));
-                        ui.selectable_value(&mut self.theme, ThemeMode::Dark, i18n::tr(self.language, "Dark"));
-                        ui.selectable_value(&mut self.theme, ThemeMode::Light, i18n::tr(self.language, "Light"));
-                    });
-                    if self.theme != theme_before {
-                        Self::save_theme(self.theme);
+            ui.horizontal(|ui| {
+                let files = i18n::tr(lang, "Add Files");
+                if mica::button(ui, p, files, Some(Icon::File), Kind::Normal, true, 0.0).clicked() {
+                    self.add_inputs(dialogs::pick_files_dialog(lang));
+                }
+                let folder = i18n::tr(lang, "Add Folder");
+                if mica::button(ui, p, folder, Some(Icon::Folder), Kind::Normal, true, 0.0).clicked() {
+                    self.add_inputs(dialogs::pick_folder_dialog(lang, "Select Folder to Compress"));
+                }
+                let any = !self.create_inputs.is_empty();
+                if mica::button(ui, p, i18n::tr(lang, "Clear"), None, Kind::Subtle, any, 0.0).clicked() {
+                    self.create_inputs.clear();
+                }
+            });
+            ui.add_space(4.0);
+            self.draw_inputs(ui, p);
+
+            // Inline archive path field with Browse (WinRAR-style).
+            section(ui, i18n::tr(lang, "Archive name:"));
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - 90.0).max(120.0);
+                mica::text_field(ui, p, &mut self.create_output, "archive.zip", width, None);
+                if mica::button(ui, p, i18n::tr(lang, "Browse..."), None, Kind::Normal, true, 0.0).clicked() {
+                    // Use save dialog to pick output path, then put into field.
+                    let ext = self.create_format.extension();
+                    let stem = self.create_inputs.first().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "archive".into());
+                    let default_name = format!("{stem}.{ext}");
+                    if let Some(out) = dialogs::save_archive_dialog(lang, None, &default_name, ext) {
+                        self.create_output = out.display().to_string();
                     }
-                    ui.horizontal(|ui| {
-                        ui.label(i18n::tr(self.language, "Language:"));
-                        let mut chosen = self.language;
-                        egui::ComboBox::from_id_salt("language_select")
-                            .selected_text(chosen.label())
-                            .show_ui(ui, |ui| {
-                                for lang in i18n::Language::ALL {
-                                    ui.selectable_value(&mut chosen, lang, lang.label());
-                                }
-                            });
-                        if chosen != self.language {
-                            self.language = chosen;
-                            Self::save_language(chosen);
+                }
+            });
+
+            let formats = [
+                ArchiveFormat::Zip,
+                ArchiveFormat::SevenZ,
+                ArchiveFormat::Rar,
+                ArchiveFormat::TarGz,
+                ArchiveFormat::Tar,
+                ArchiveFormat::Zst,
+            ]
+            .map(|f| (f, f.label()));
+            section(ui, i18n::tr(lang, "Format:"));
+            mica::segmented(ui, p, &mut self.create_format, &formats);
+            let is_rar = self.create_format == ArchiveFormat::Rar;
+            let rar_ready = is_rar && self.rar_ready();
+            if rar_ready {
+                let used = i18n::trf(lang, "Using external Rar.exe: {}", &[self.rar_exe_path.trim()]);
+                ui.add(egui::Label::new(RichText::new(used).size(13.0).color(p.ok)).truncate());
+            } else if is_rar {
+                let missing = i18n::tr(lang, "Creating .rar requires WinRAR's external Rar.exe.");
+                ui.add(egui::Label::new(RichText::new(missing).size(13.0).color(p.icon)).wrap());
+                if ui.link(i18n::tr(lang, "Configure in Settings")).clicked() {
+                    self.show_settings = true;
+                }
+            }
+
+            section(ui, i18n::tr(lang, "Compression:"));
+            let levels = [
+                (CompressionLevel::Store, "Store"),
+                (CompressionLevel::Fast, "Fast"),
+                (CompressionLevel::Normal, "Normal"),
+                (CompressionLevel::Maximum, "Max"),
+            ]
+            .map(|(level, key)| (level, i18n::tr(lang, key)));
+            mica::segmented(ui, p, &mut self.create_level, &levels);
+
+            section(ui, i18n::tr(lang, "Split to volumes:"));
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("create_split_preset")
+                    .selected_text(self.create_split_preset.label(lang))
+                    .show_ui(ui, |ui| {
+                        for preset in [
+                            SplitPreset::None,
+                            SplitPreset::Mb10,
+                            SplitPreset::Mb100,
+                            SplitPreset::Mb700,
+                            SplitPreset::Gb2,
+                            SplitPreset::Gb4,
+                            SplitPreset::Custom,
+                        ] {
+                            ui.selectable_value(
+                                &mut self.create_split_preset,
+                                preset,
+                                preset.label(lang),
+                            );
                         }
                     });
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.strong(i18n::tr(self.language, "External RAR Encoder (optional, Total Commander style)"));
-                    ui.label(
-                        RichText::new(i18n::tr(self.language, "Point to WinRAR's Rar.exe to enable creating .rar archives without bundling proprietary code."))
-                            .small()
-                            .weak(),
-                    );
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut self.rar_exe_path)
-                                    .desired_width(260.0)
-                                    .hint_text(r"C:\Program Files\WinRAR\Rar.exe"),
-                            )
-                            .changed()
-                        {
-                            Self::save_rar_exe_path(&self.rar_exe_path);
-                        }
-                        if ui.button(i18n::tr(self.language, "Browse...")).clicked() {
-                            if let Some(p) = dialogs::pick_rar_exe_dialog(self.language) {
-                                self.rar_exe_path = p.to_string_lossy().into_owned();
-                                Self::save_rar_exe_path(&self.rar_exe_path);
-                            }
-                        }
-                        if ui.button(i18n::tr(self.language, "Auto-detect")).clicked() {
-                            if let Some(p) = Self::detect_rar_exe() {
-                                self.rar_exe_path = p.to_string_lossy().into_owned();
-                                Self::save_rar_exe_path(&self.rar_exe_path);
-                                self.toast = Some(i18n::trf(
-                                    self.language,
-                                    "Found Rar.exe: {}",
-                                    &[&self.rar_exe_path],
-                                ));
-                            } else {
-                                self.last_error = Some(i18n::tr(self.language, "Rar.exe not found in default WinRAR paths or PATH.").to_owned());
-                            }
-                        }
+                if self.create_split_preset == SplitPreset::Custom {
+                    let width = ui.available_width().max(100.0);
+                    mica::text_field(ui, p, &mut self.create_split_custom, "100M / 1.5G", width, None);
+                }
+            });
+            let split_res = self.resolved_create_volume_size();
+            if let Err(err) = &split_res {
+                ui.label(egui::RichText::new(err).size(12.0).color(p.icon));
+            }
+
+            if self.create_format.supports_encryption() || is_rar {
+                section(ui, i18n::tr(lang, "Password (optional):"));
+                let width = ui.available_width();
+                let secret = Some((&mut self.create_show_password, i18n::tr(lang, "Show password")));
+                mica::text_field(ui, p, &mut self.create_password, "", width, secret);
+            }
+
+            // WinRAR-style options.
+            section(ui, i18n::tr(lang, "Options:"));
+            ui.checkbox(&mut self.create_delete_source, i18n::tr(lang, "Delete source files after archiving"));
+            ui.checkbox(&mut self.create_overwrite, i18n::tr(lang, "Overwrite existing archive"));
+
+            let ready = !self.create_inputs.is_empty() && !busy && split_res.is_ok() && (!is_rar || rar_ready) && !self.create_output.trim().is_empty();
+            mica::dialog_footer(ui, p, |ui| {
+                let no = i18n::tr(lang, "Cancel");
+                cancel |= mica::button(ui, p, no, None, Kind::Normal, true, 112.0).clicked();
+                create |= mica::button(ui, p, i18n::tr(lang, "OK"), None, Kind::Primary, ready, 140.0).clicked();
+            });
+        });
+        if !open || cancel {
+            self.close_create();
+        }
+        if create {
+            self.create_from_dialog();
+        }
+    }
+
+    /// Files and folders to compress, each one with a button to remove it.
+    fn draw_inputs(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        const ROW: f32 = 32.0;
+        let lang = self.language;
+        let (card, _) = ui.allocate_exact_size(vec2(ui.available_width(), 140.0), Sense::hover());
+        ui.painter().rect(card, Rounding::same(8.0), p.card, Stroke::new(1.0_f32, p.line));
+        if self.create_inputs.is_empty() {
+            let title = Rect::from_center_size(card.center() - vec2(0.0, 11.0), vec2(card.width() - 24.0, 22.0));
+            let text = i18n::tr(lang, "Drop files or folders here");
+            mica::text_in(ui, title, text, mica::semibold(15.0), p.text, Align2::CENTER_CENTER);
+            let sub = title.translate(vec2(0.0, 23.0));
+            let text = i18n::tr(lang, "No files or folders selected.");
+            mica::text_in(ui, sub, text, FontId::proportional(13.0), p.sub, Align2::CENTER_CENTER);
+            return;
+        }
+        let mut remove = None;
+        let mut list = ui.new_child(UiBuilder::new().max_rect(card.shrink(4.0)));
+        list.spacing_mut().item_spacing.y = 0.0;
+        ScrollArea::vertical().auto_shrink([false; 2]).show_rows(
+            &mut list,
+            ROW,
+            self.create_inputs.len(),
+            |ui, range| {
+                for i in range {
+                    let path = &self.create_inputs[i];
+                    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+                    let glyph = if path.is_dir() { Icon::Folder } else { Icon::File };
+                    mica::icon(ui.painter(), row.left_center() + vec2(18.0, 0.0), 16.0, glyph, p.icon);
+                    let close = Rect::from_center_size(row.right_center() - vec2(24.0, 0.0), Vec2::splat(26.0));
+                    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+                    let mut text =
+                        Rect::from_min_max(row.min + vec2(36.0, 0.0), pos2(close.left() - 8.0, row.bottom()));
+                    let used =
+                        mica::text_in(ui, text, &name, FontId::proportional(13.0), p.text, Align2::LEFT_CENTER);
+                    text.min.x += used + 12.0;
+                    if let Some(folder) = path.parent().filter(|_| text.width() > 40.0) {
+                        let folder = folder.to_string_lossy();
+                        mica::text_in(ui, text, &folder, FontId::proportional(12.0), p.sub, Align2::LEFT_CENTER);
+                    }
+                    let label = i18n::tr(lang, "Remove");
+                    let resp = ui.interact(close, ui.id().with(("remove", i)), Sense::click());
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{label}: {name}"))
                     });
-                    let rar_ok = !self.rar_exe_path.trim().is_empty()
-                        && std::path::Path::new(self.rar_exe_path.trim()).is_file();
-                    ui.label(
-                        RichText::new(if rar_ok {
-                            i18n::tr(self.language, "Status: Rar.exe found — creating .rar archives is enabled.")
-                        } else {
-                            i18n::tr(self.language, "Status: Not configured (extracting .rar still works built-in).")
-                        })
-                        .small()
-                        .color(if rar_ok {
-                            Color32::from_rgb(89, 195, 123)
-                        } else {
-                            Color32::GRAY
-                        }),
-                    );
-                    ui.separator();
-                    #[cfg(windows)]
-                    {
-                        let mut enabled = self.ctx_menu_enabled;
-                        if ui
-                            .checkbox(&mut enabled, i18n::tr(self.language, "Windows Explorer right-click menu (HKCU, no admin)"))
-                            .changed()
-                        {
-                            match context_menu::set_enabled(enabled, self.language) {
-                                Ok(st) => self.ctx_menu_enabled = st.enabled,
-                                Err(e) => self.last_error = Some(e),
-                            }
-                        }
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.strong(i18n::tr(self.language, "Updates"));
-                            ui.label(RichText::new(i18n::trf(self.language, "Current: v{}", &[APP_VERSION])).weak());
-                            if ui
-                                .add_enabled(!self.update_checking, egui::Button::new(i18n::tr(self.language, "Check now")))
-                                .clicked()
-                            {
-                                self.trigger_update_check(ctx.clone());
+                    if resp.hovered() || resp.has_focus() {
+                        ui.painter().rect_filled(close, Rounding::same(4.0), p.hover);
+                    }
+                    mica::icon(ui.painter(), close.center(), 13.0, Icon::Remove, p.sub);
+                    if resp.on_hover_text(label).clicked() {
+                        remove = Some(i);
+                    }
+                }
+            },
+        );
+        if let Some(i) = remove {
+            self.create_inputs.remove(i);
+        }
+    }
+
+    /// The dialog keeps the password, so it must open hidden the next time.
+    fn close_create(&mut self) {
+        self.show_create = false;
+        self.create_show_password = false;
+        self.create_output.clear();
+    }
+
+    fn create_from_dialog(&mut self) {
+        let out = std::path::PathBuf::from(self.create_output.trim());
+        if out.as_os_str().is_empty() {
+            return;
+        }
+        let ext = self.create_format.extension();
+        // Ensure extension matches format if missing.
+        let out = if out.extension().is_none() {
+            out.with_extension(ext.trim_start_matches('.'))
+        } else {
+            out
+        };
+        let volume_size = match self.resolved_create_volume_size() {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let pw = (!self.create_password.is_empty()).then(|| self.create_password.clone());
+        let inputs = self.create_inputs.clone();
+        let delete_source = self.create_delete_source;
+        self.close_create();
+        self.start_create_direct(inputs, out, self.create_format, self.create_level, pw, volume_size, delete_source);
+    }
+
+    fn resolved_create_volume_size(&self) -> Result<Option<u64>, String> {
+        match self.create_split_preset {
+            SplitPreset::None => Ok(None),
+            SplitPreset::Mb10 => Ok(Some(10 * 1024 * 1024)),
+            SplitPreset::Mb100 => Ok(Some(100 * 1024 * 1024)),
+            SplitPreset::Mb700 => Ok(Some(700 * 1024 * 1024)),
+            SplitPreset::Gb2 => Ok(Some(2 * 1024 * 1024 * 1024)),
+            SplitPreset::Gb4 => Ok(Some(4 * 1024 * 1024 * 1024)),
+            SplitPreset::Custom => rustyrar_core::parse_volume_size(&self.create_split_custom)
+                .map(Some)
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+
+    fn extract_dialog(&mut self, ctx: &egui::Context, p: &Palette, busy: bool) {
+        let lang = self.language;
+        let owner = self.backdrop;
+        let archive = self.extract_archive.clone();
+        let Some(archive) = archive else {
+            self.show_extract = false;
+            return;
+        };
+        let (mut ok, mut cancel) = (false, false);
+        let title = i18n::tr(lang, "Extract Files");
+        let size = vec2(560.0, 320.0);
+        let open = mica::dialog(ctx, p, lang, owner, "extract_dialog", title, size, |ui| {
+            let name = archive.file_name().unwrap_or_default().to_string_lossy();
+            ui.label(RichText::new(i18n::trf(lang, "Extract from: {}", &[&name])).size(13.0).color(p.sub));
+            ui.add_space(6.0);
+            section(ui, i18n::tr(lang, "Extract to:"));
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - 90.0).max(120.0);
+                mica::text_field(ui, p, &mut self.extract_dest, "", width, None);
+                if mica::button(ui, p, i18n::tr(lang, "Browse..."), None, Kind::Normal, true, 0.0).clicked() {
+                    if let Some(dir) = dialogs::pick_folder_dialog(lang, "Select Extract Folder") {
+                        self.extract_dest = dir.display().to_string();
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            section(ui, i18n::tr(lang, "Options:"));
+            ui.checkbox(&mut self.extract_overwrite, i18n::tr(lang, "Overwrite existing files"));
+            ui.checkbox(&mut self.extract_new_folder, i18n::tr(lang, "Extract to new folder"));
+            let ready = !busy && !self.extract_dest.trim().is_empty();
+            mica::dialog_footer(ui, p, |ui| {
+                cancel |= mica::button(ui, p, i18n::tr(lang, "Cancel"), None, Kind::Normal, true, 112.0).clicked();
+                ok |= mica::button(ui, p, i18n::tr(lang, "OK"), None, Kind::Primary, ready, 140.0).clicked();
+            });
+        });
+        if !open || cancel {
+            self.show_extract = false;
+            self.extract_archive = None;
+        }
+        if ok {
+            let dest = std::path::PathBuf::from(self.extract_dest.trim());
+            let target = if self.extract_new_folder {
+                ExtractTarget::ToFolder
+            } else {
+                ExtractTarget::Custom(dest)
+            };
+            let archive = self.extract_archive.clone().unwrap();
+            let overwrite = self.extract_overwrite;
+            let entries = self.selection_for_extract();
+            self.show_extract = false;
+            self.extract_archive = None;
+            self.start_extract(archive, target, entries, overwrite);
+        }
+    }
+
+    fn settings_dialog(&mut self, ctx: &egui::Context, p: &Palette) {
+        let lang = self.language;
+        let owner = self.backdrop;
+        let mut done = false;
+        let title = i18n::tr(lang, "Settings");
+        let size = vec2(600.0, 480.0);
+        let open = mica::dialog(ctx, p, lang, owner, "settings_dialog", title, size, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            settings_card(ui, p, |ui| {
+                settings_row(ui, p, i18n::tr(lang, "Color theme:"), 300.0, |ui| {
+                    let mut theme = self.theme;
+                    let options = [
+                        (ThemeMode::System, i18n::tr(lang, "System")),
+                        (ThemeMode::Light, i18n::tr(lang, "Light")),
+                        (ThemeMode::Dark, i18n::tr(lang, "Dark")),
+                    ];
+                    mica::segmented(ui, p, &mut theme, &options);
+                    if theme != self.theme {
+                        self.set_theme(theme);
+                    }
+                });
+                settings_row(ui, p, i18n::tr(lang, "Language:"), 300.0, |ui| {
+                    let mut chosen = lang;
+                    egui::ComboBox::from_id_salt("language_select")
+                        .width(180.0)
+                        .selected_text(chosen.label())
+                        .show_ui(ui, |ui| {
+                            for lang in Language::ALL {
+                                ui.selectable_value(&mut chosen, lang, lang.label());
                             }
                         });
-                        if self.update_checking {
-                            ui.label(RichText::new(i18n::tr(self.language, "Checking GitHub Releases...")).weak());
-                        } else if let Some(err) = &self.update_error {
-                            ui.label(RichText::new(err).color(Color32::from_rgb(248, 113, 113)).small());
-                        } else if let Some(info) = self.update_info.clone() {
-                            if info.update_available {
-                                ui.label(
-                                    RichText::new(i18n::trf(
-                                        self.language,
-                                        "New version v{} available!",
-                                        &[&info.latest_version],
-                                    ))
-                                        .color(ACCENT)
-                                        .strong(),
-                                );
-                                if let (Some(url), Some(name)) = (info.installer_url, info.installer_name) {
-                                    if ui.button(i18n::tr(self.language, "Download & Install Update")).clicked() {
-                                        if let Err(e) = updater::download_and_launch_installer(&url, &name) {
-                                            self.update_error = Some(e);
-                                        } else {
-                                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                        }
-                                    }
+                    if chosen != lang {
+                        self.language = chosen;
+                        Self::save_language(chosen);
+                        Self::relabel_context_menu(self);
+                    }
+                });
+            });
+            settings_card(ui, p, |ui| {
+                let lang = self.language;
+                settings_row(ui, p, i18n::tr(lang, "Close when done:"), 300.0, |ui| {
+                    let mut enabled = self.quick_close_delay_secs.is_some();
+                    if ui.checkbox(&mut enabled, "").changed() {
+                        self.quick_close_delay_secs = enabled.then_some(0);
+                        Self::save_quick_close_delay(self.quick_close_delay_secs);
+                    }
+                    if let Some(mut delay) = self.quick_close_delay_secs {
+                        egui::ComboBox::from_id_salt("quick_close_delay")
+                            .width(120.0)
+                            .selected_text(format!("{delay} s"))
+                            .show_ui(ui, |ui| {
+                                for &d in &[0u64, 1, 3, 5] {
+                                    ui.selectable_value(&mut delay, d, format!("{} s", d));
                                 }
-                            } else {
-                                ui.label(
-                                    RichText::new(i18n::tr(self.language, "You are on the latest version."))
-                                        .color(Color32::from_rgb(89, 195, 123)),
-                                );
+                            });
+                        if Some(delay) != self.quick_close_delay_secs {
+                            self.quick_close_delay_secs = Some(delay);
+                            Self::save_quick_close_delay(Some(delay));
+                        }
+                    }
+                });
+            });
+            settings_card(ui, p, |ui| self.draw_rar_settings(ui, p));
+            #[cfg(windows)]
+            {
+                settings_card(ui, p, |ui| {
+                    let label = i18n::tr(lang, "Windows Explorer right-click menu (HKCU, no admin)");
+                    settings_row(ui, p, label, 60.0, |ui| {
+                        let mut enabled = self.ctx_menu_enabled;
+                        if mica::toggle(ui, p, &mut enabled, label) {
+                            let rar = self.rar_exe_path.trim();
+                            let rar = (!rar.is_empty()).then_some(rar);
+                            match context_menu::set_enabled(enabled, lang, rar) {
+                                Ok(st) => {
+                                    self.ctx_menu_enabled = st.enabled;
+                                    self.settings_error = None;
+                                }
+                                Err(e) => self.settings_error = Some(e),
                             }
                         }
-                        ui.separator();
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label(i18n::tr(self.language, "About RustyRAR by Sujalx7 —"));
-                        ui.hyperlink_to("github.com/Sujalx77/Rustyrar", GITHUB_URL);
                     });
                 });
-            self.show_settings = open;
+                settings_card(ui, p, |ui| self.draw_updates(ui, p));
+            }
+            if let Some(err) = &self.settings_error {
+                ui.label(RichText::new(err).size(13.0).color(p.error));
+            }
+            mica::dialog_footer(ui, p, |ui| {
+                done |= mica::button(ui, p, i18n::tr(lang, "OK"), None, Kind::Primary, true, 112.0).clicked();
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let about = i18n::tr(lang, "About RustyRAR by Sujalx7 —");
+                    ui.label(RichText::new(about).size(13.0).color(p.sub));
+                    ui.hyperlink_to(RichText::new("github.com/Sujalx77/Rustyrar").size(13.0), GITHUB_URL);
+                });
+            });
+        });
+        self.show_settings = open && !done;
+        if !self.show_settings {
+            self.settings_error = None;
+        }
+    }
+
+    /// Path of the external Rar.exe that creates .rar archives.
+    fn draw_rar_settings(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let lang = self.language;
+        let title = i18n::tr(lang, "External RAR Encoder (optional, Total Commander style)");
+        ui.label(RichText::new(title).size(14.0));
+        let about = "Point to WinRAR's Rar.exe to enable creating .rar archives without bundling proprietary code.";
+        ui.label(RichText::new(i18n::tr(lang, about)).size(12.5).color(p.sub));
+        ui.horizontal(|ui| {
+            // The buttons go first, from the right, and the field takes what is left.
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), 34.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    let mut found = None;
+                    if mica::button(ui, p, i18n::tr(lang, "Auto-detect"), None, Kind::Normal, true, 0.0).clicked() {
+                        found = Self::detect_rar_exe();
+                        self.settings_error = found.is_none().then(|| {
+                            i18n::tr(lang, "Rar.exe not found in default WinRAR paths or PATH.").to_owned()
+                        });
+                    }
+                    if mica::button(ui, p, i18n::tr(lang, "Browse..."), None, Kind::Normal, true, 0.0).clicked() {
+                        found = dialogs::pick_rar_exe_dialog(lang);
+                    }
+                    if let Some(path) = found {
+                        self.rar_exe_path = path.to_string_lossy().into_owned();
+                        Self::save_rar_exe_path(&self.rar_exe_path);
+                        self.settings_error = None;
+                    }
+                    let width = ui.available_width();
+                    let hint = r"C:\Program Files\WinRAR\Rar.exe";
+                    if mica::text_field(ui, p, &mut self.rar_exe_path, hint, width, None).changed() {
+                        Self::save_rar_exe_path(&self.rar_exe_path);
+                    }
+                },
+            );
+        });
+        let (state, color) = if self.rar_ready() {
+            ("Status: Rar.exe found — creating .rar archives is enabled.", p.ok)
+        } else {
+            ("Status: Not configured (extracting .rar still works built-in).", p.sub)
+        };
+        ui.label(RichText::new(i18n::tr(lang, state)).size(12.5).color(color));
+    }
+
+    #[cfg(windows)]
+    fn draw_updates(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let lang = self.language;
+        let title = format!(
+            "{}  •  {}",
+            i18n::tr(lang, "Updates"),
+            i18n::trf(lang, "Current: v{}", &[APP_VERSION])
+        );
+        settings_row(ui, p, &title, 180.0, |ui| {
+            let ready = !self.update_checking;
+            if mica::button(ui, p, i18n::tr(lang, "Check now"), None, Kind::Normal, ready, 0.0).clicked() {
+                self.trigger_update_check(ui.ctx().clone());
+            }
+        });
+        let (text, color) = if self.update_checking {
+            (i18n::tr(lang, "Checking GitHub Releases...").to_owned(), p.sub)
+        } else if let Some(err) = &self.update_error {
+            (err.clone(), p.error)
+        } else if let Some(info) = &self.update_info {
+            if info.update_available {
+                (i18n::trf(lang, "New version v{} available!", &[&info.latest_version]), p.icon)
+            } else {
+                (i18n::tr(lang, "You are on the latest version.").to_owned(), p.ok)
+            }
+        } else {
+            return;
+        };
+        ui.label(RichText::new(text).size(13.0).color(color));
+        if self.update_error.is_some() {
+            let url = self
+                .update_info
+                .as_ref()
+                .map(|i| i.release_url.clone())
+                .unwrap_or_else(|| "https://github.com/Sujalx77/Rustyrar/releases".to_owned());
+            let open = i18n::tr(lang, "Open release page");
+            if mica::button(ui, p, open, None, Kind::Normal, true, 0.0).clicked() {
+                updater::open_url(&url);
+            }
+            return;
+        }
+        let Some(info) = self.update_info.clone().filter(|i| i.update_available && !self.update_checking) else {
+            return;
+        };
+        if let (Some(url), Some(name)) = (info.installer_url, info.installer_name) {
+            let install = i18n::tr(lang, "Download & Install Update");
+            if mica::button(ui, p, install, None, Kind::Primary, true, 0.0).clicked() {
+                match updater::download_and_launch_installer(&url, &name, info.checksums_url.as_deref()) {
+                    Ok(_) => ui.ctx().send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close),
+                    Err(e) => self.update_error = Some(e),
+                }
+            }
+        }
+        // Manual download that does not use the in-app downloader.
+        let release_url = info.release_url.clone();
+        let manual = i18n::tr(lang, "Download from GitHub");
+        if mica::button(ui, p, manual, None, Kind::Normal, true, 0.0).clicked() {
+            updater::open_url(&release_url);
         }
     }
 }
 
+/// Numbers under the progress bar of a quick window.
+struct QuickStats {
+    elapsed_ms: u64,
+    eta_ms: Option<u64>,
+    speed_mb_s: f64,
+    files: (u64, u64),
+    bytes: (u64, u64),
+}
+
+impl QuickStats {
+    fn draw(&self, ui: &mut egui::Ui, p: &Palette, lang: Language, paused: bool) {
+        let known = |ok: bool, text: String| if ok { text } else { "—".to_owned() };
+        let elapsed = fmt_clock(self.elapsed_ms);
+        let left = self.eta_ms.filter(|_| !paused).map_or_else(|| "—".to_owned(), fmt_clock);
+        let speed = known(!paused && self.speed_mb_s > 0.0, format!("{:.1} MB/s", self.speed_mb_s));
+        let files = known(self.files.1 > 0, format!("{} / {}", self.files.0, self.files.1));
+        let bytes = known(
+            self.bytes.1 > 0,
+            format!("{} / {}", fmt_bytes(self.bytes.0), fmt_bytes(self.bytes.1)),
+        );
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+        // A narrow window uses a smaller value font and gives the processed size more room,
+        // so none of the values is cut off.
+        let narrow = row.width() < 460.0;
+        let value_size = if narrow { 13.0 } else { 14.0 };
+        // The processed size is the longest value, so it gets the widest column.
+        let shares = if narrow {
+            [0.17, 0.17, 0.16, 0.15, 0.35]
+        } else {
+            [0.18, 0.18, 0.16, 0.18, 0.30]
+        };
+        let mut x = row.left();
+        for ((label, value), share) in [
+            ("Elapsed", elapsed),
+            ("Time left", left),
+            ("Speed", speed),
+            ("Files", files),
+            ("Processed", bytes),
+        ]
+        .into_iter()
+        .zip(shares)
+        {
+            let w = row.width() * share;
+            let top = Rect::from_min_size(pos2(x, row.top()), vec2(w - 8.0, 17.0));
+            let label = i18n::tr(lang, label);
+            mica::text_in(ui, top, label, FontId::proportional(12.0), p.sub, Align2::LEFT_CENTER);
+            let bottom = Rect::from_min_size(pos2(x, row.top() + 18.0), vec2(w - 4.0, 20.0));
+            mica::text_in(ui, bottom, &value, mica::semibold(value_size), p.text, Align2::LEFT_CENTER);
+            x += w;
+        }
+    }
+}
+
+fn fmt_clock(ms: u64) -> String {
+    let secs = ms / 1000;
+    format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+}
+
+fn progress_bar(ui: &mut egui::Ui, p: &Palette, width: f32, frac: f32, color: Color32) {
+    let (bar, _) = ui.allocate_exact_size(vec2(width, 6.0), Sense::hover());
+    ui.painter().rect_filled(bar, Rounding::same(3.0), p.track);
+    if frac > 0.0 {
+        let mut done = bar;
+        done.set_width((bar.width() * frac).max(6.0));
+        ui.painter().rect_filled(done, Rounding::same(3.0), color);
+    }
+}
+
+/// Title of a section inside a dialog.
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(6.0);
+    ui.label(RichText::new(heading_text(title)).font(mica::semibold(13.0)));
+}
+
+/// The dialogs put these labels above or beside the control, where the colon is not needed.
+fn heading_text(label: &str) -> &str {
+    label.trim_end_matches([':', '：', ' ', '\u{a0}'])
+}
+
+fn settings_card(ui: &mut egui::Ui, p: &Palette, content: impl FnOnce(&mut egui::Ui)) {
+    Frame::none()
+        .fill(p.card)
+        .stroke(Stroke::new(1.0_f32, p.line))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::symmetric(16.0, 10.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            content(ui);
+        });
+}
+
+/// Title on the left, control on the right.
+fn settings_row(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    title: &str,
+    control_width: f32,
+    control: impl FnOnce(&mut egui::Ui),
+) {
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+    let split = row.right() - control_width;
+    let left = Rect::from_min_max(row.min, pos2(split - 12.0, row.bottom()));
+    let title = heading_text(title);
+    mica::text_in(ui, left, title, FontId::proportional(14.0), p.text, Align2::LEFT_CENTER);
+    let right = Rect::from_min_max(pos2(split, row.top()), row.max);
+    control(&mut ui.new_child(
+        UiBuilder::new().max_rect(right).layout(Layout::right_to_left(Align::Center)),
+    ));
+}
+
 impl eframe::App for RustyRarApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if self.backdrop.active {
+            [0.0; 4]
+        } else {
+            let p = self.palette();
+            [
+                p.base.r() as f32 / 255.0,
+                p.base.g() as f32 / 255.0,
+                p.base.b() as f32 / 255.0,
+                1.0,
+            ]
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Keep the window truly borderless, so a click lands on what is drawn under it.
+        self.backdrop.keep_borderless();
         self.apply_theme(ctx);
         self.poll_shared();
+        #[cfg(windows)]
+        self.finish_drag_out(ctx);
+        self.poll_open();
+        self.poll_preview(ctx);
+        #[cfg(target_os = "macos")]
+        for action in macos_open::take_actions() {
+            match action {
+                macos_open::MacOsAction::OpenArchive(path) => self.open_archive(path),
+                macos_open::MacOsAction::Extract { archive, target } => {
+                    self.start_extract(archive, target, Vec::new(), false);
+                }
+                macos_open::MacOsAction::Create { output, inputs } => {
+                    self.create_inputs = inputs;
+                    self.show_create = true;
+                    let _ = output;
+                }
+            }
+        }
         match self.mode {
-            LaunchMode::QuickExtract { .. } | LaunchMode::QuickCreate { .. } => {
+            LaunchMode::QuickExtract { .. }
+            | LaunchMode::QuickCreate { .. }
+            | LaunchMode::QuickTest { .. } => {
                 self.draw_quick_mode(ctx);
             }
-            LaunchMode::Normal(_) => {
+            LaunchMode::Normal(_) | LaunchMode::AddToArchive { .. } => {
                 self.draw_main_ui(ctx);
             }
         }
+        // After drawing, so no widget changes the cursor again.
+        #[cfg(target_os = "linux")]
+        self.poll_drag_out(ctx);
+    }
+}
+
+impl Drop for RustyRarApp {
+    fn drop(&mut self) {
+        cleanup_own_open_dir();
+        tempfiles::sweep();
     }
 }
 
 fn main() -> eframe::Result<()> {
-    let mode = parse_launch_mode();
+    // Clear the files that earlier runs opened from archives.
+    cleanup_old_open_dirs();
+    tempfiles::sweep();
+    let mode = if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--choose-extract-folder"))
+    {
+        let Some(archive) = std::env::args_os().nth(2) else { return Ok(()) };
+        let Some(dir) = dialogs::pick_folder_dialog(RustyRarApp::load_language(), "Select Extract Folder") else {
+            return Ok(());
+        };
+        LaunchMode::QuickExtract {
+            archive: PathBuf::from(archive),
+            target: ExtractTarget::Custom(dir),
+        }
+    } else {
+        parse_launch_mode()
+    };
     let is_quick = matches!(
         mode,
-        LaunchMode::QuickExtract { .. } | LaunchMode::QuickCreate { .. }
+        LaunchMode::QuickExtract { .. }
+            | LaunchMode::QuickCreate { .. }
+            | LaunchMode::QuickTest { .. }
     );
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP_TITLE)
         .with_app_id("dev.rustyrar.app")
         .with_inner_size(if is_quick {
-            [500.0, 300.0]
+            [520.0, 282.0]
         } else {
-            [1040.0, 680.0]
+            [1160.0, 720.0]
         })
         .with_min_inner_size(if is_quick {
-            [440.0, 240.0]
+            [440.0, 282.0]
         } else {
             [720.0, 460.0]
-        });
+        })
+        // On Windows the app draws the title bar and Windows paints the background (Mica).
+        .with_decorations(!mica::CUSTOM_FRAME)
+        .with_transparent(cfg!(windows))
+        .with_resizable(true)
+        .with_maximize_button(true);
     if let Some(icon) = load_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -2107,7 +4804,11 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         APP_TITLE,
         options,
-        Box::new(move |cc| Ok(Box::new(RustyRarApp::new(cc, mode)))),
+        Box::new(move |cc| {
+            #[cfg(target_os = "macos")]
+            macos_open::install();
+            Ok(Box::new(RustyRarApp::new(cc, mode)))
+        }),
     )
 }
 
@@ -2121,13 +4822,14 @@ struct DisplayRow {
     ratio: Option<f64>,
     modified: Option<String>,
     method: Option<String>,
+    crc32: Option<u32>,
     encrypted: bool,
 }
 
 fn normalize_archive_path(path: &str) -> String {
     path.replace('\\', "/")
         .split('/')
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && *s != ".")
         .collect::<Vec<_>>()
         .join("/")
 }
@@ -2139,11 +4841,103 @@ fn parent_dir(current_dir: &str) -> String {
     }
 }
 
+/// True for a selected entry and for everything inside a selected folder. An empty selection
+/// means the whole archive.
+fn in_selection(path: &str, selected: &[String]) -> bool {
+    selected.is_empty()
+        || selected
+            .iter()
+            .any(|s| path.strip_prefix(s.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+}
+
+/// Id of the main window, when the app runs on X11.
+#[cfg(target_os = "linux")]
+fn x11_window(cc: &eframe::CreationContext<'_>) -> Option<u32> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match cc.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Xlib(h) => u32::try_from(h.window).ok(),
+        RawWindowHandle::Xcb(h) => Some(h.window.get()),
+        _ => None,
+    }
+}
+
+/// Single click selects one row, Ctrl+click toggles a row, Shift+click selects a range.
+fn apply_row_click(
+    rows: &[DisplayRow],
+    idx: usize,
+    shift: bool,
+    toggle: bool,
+    selected: &mut std::collections::BTreeSet<String>,
+    anchor: &mut Option<String>,
+) {
+    let Some(row) = rows.get(idx) else {
+        return;
+    };
+    let path = row.full_path.clone();
+    if shift {
+        let start = anchor
+            .as_ref()
+            .and_then(|a| rows.iter().position(|r| &r.full_path == a))
+            .unwrap_or(idx);
+        let (lo, hi) = if start <= idx { (start, idx) } else { (idx, start) };
+        *selected = rows[lo..=hi].iter().map(|r| r.full_path.clone()).collect();
+    } else if toggle {
+        if !selected.remove(&path) {
+            selected.insert(path.clone());
+        }
+        *anchor = Some(path);
+    } else {
+        *selected = std::iter::once(path.clone()).collect();
+        *anchor = Some(path);
+    }
+}
+
+/// Up/Down arrows move a single selection through the visible rows.
+fn move_row_selection(
+    rows: &[DisplayRow],
+    delta: isize,
+    selected: &mut std::collections::BTreeSet<String>,
+    anchor: &mut Option<String>,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let current = anchor
+        .as_ref()
+        .and_then(|a| rows.iter().position(|r| &r.full_path == a));
+    let next = match current {
+        Some(i) => (i as isize + delta).clamp(0, rows.len() as isize - 1) as usize,
+        None => 0,
+    };
+    if let Some(row) = rows.get(next) {
+        *selected = std::iter::once(row.full_path.clone()).collect();
+        *anchor = Some(row.full_path.clone());
+    }
+}
+
+/// What to tell the user when the target drive could not store the Mark of the Web.
+fn unmarked_warning(lang: Language, unmarked: u64) -> Option<String> {
+    let key = "Files without the internet mark: {}. Windows will not warn before it opens them.";
+    (unmarked > 0).then(|| i18n::trf(lang, key, &[&unmarked.to_string()]))
+}
+
+/// Files that were extracted before an error or a cancel can remain, so both texts are needed.
+fn add_warning(message: String, warning: Option<String>) -> String {
+    match warning {
+        Some(warning) => format!("{message}. {warning}"),
+        None => message,
+    }
+}
+
 fn build_dir_view(entries: &[ArchiveEntry], current_dir: &str, filter_lower: &str) -> Vec<DisplayRow> {
     if !filter_lower.is_empty() {
         let mut out: Vec<DisplayRow> = entries
             .iter()
-            .filter(|e| e.path.to_lowercase().contains(filter_lower))
+            .filter(|e| {
+                // The list shows hidden marks as "[U+202E]", so that text must be found as well.
+                e.path.to_lowercase().contains(filter_lower)
+                    || rustyrar_core::visible_name(&e.path).to_lowercase().contains(filter_lower)
+            })
             .map(|e| {
                 let norm = normalize_archive_path(&e.path);
                 DisplayRow {
@@ -2155,6 +4949,7 @@ fn build_dir_view(entries: &[ArchiveEntry], current_dir: &str, filter_lower: &st
                     ratio: e.ratio,
                     modified: e.modified.clone(),
                     method: e.method.clone(),
+                    crc32: e.crc32,
                     encrypted: e.encrypted,
                 }
             })
@@ -2208,6 +5003,7 @@ fn build_dir_view(entries: &[ArchiveEntry], current_dir: &str, filter_lower: &st
                 ratio: None,
                 modified: None,
                 method: None,
+                crc32: None,
                 encrypted: false,
             });
         } else if e.is_dir {
@@ -2225,6 +5021,7 @@ fn build_dir_view(entries: &[ArchiveEntry], current_dir: &str, filter_lower: &st
                 ratio: None,
                 modified: None,
                 method: None,
+                crc32: e.crc32,
                 encrypted: e.encrypted,
             });
             entry.modified = e.modified.clone().or_else(|| entry.modified.clone());
@@ -2240,6 +5037,7 @@ fn build_dir_view(entries: &[ArchiveEntry], current_dir: &str, filter_lower: &st
                 ratio: e.ratio,
                 modified: e.modified.clone(),
                 method: e.method.clone(),
+                crc32: e.crc32,
                 encrypted: e.encrypted,
             });
         }
@@ -2301,6 +5099,77 @@ mod dir_view_tests {
     }
 
     #[test]
+    fn finder_launch_flags_are_skipped() {
+        assert!(is_launch_flag(std::ffi::OsStr::new("-psn_0_123456")));
+        assert!(is_launch_flag(std::ffi::OsStr::new("-AppleLanguages")));
+        assert!(is_launch_flag(std::ffi::OsStr::new("--to-folder")));
+        assert!(!is_launch_flag(std::ffi::OsStr::new("-notes.zip")));
+        assert!(!is_launch_flag(std::ffi::OsStr::new("photo one.zip")));
+    }
+
+    #[test]
+    fn first_existing_path_skips_flags_and_finds_the_file() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let args = vec![
+            std::ffi::OsString::from("-psn_0_42"),
+            std::ffi::OsString::from("-AppleLanguages"),
+            std::ffi::OsString::from("(en)"),
+            manifest.clone().into_os_string(),
+        ];
+        assert_eq!(first_existing_path(&args), Some(manifest));
+
+        let missing = vec![
+            std::ffi::OsString::from("-psn_0_42"),
+            std::ffi::OsString::from("no-such-file.zip"),
+        ];
+        assert_eq!(first_existing_path(&missing), None);
+    }
+
+    #[test]
+    fn click_select_toggle_and_range() {
+        let rows = build_dir_view(
+            &[
+                mk("a.txt", false, 1),
+                mk("b.txt", false, 2),
+                mk("c.txt", false, 3),
+            ],
+            "",
+            "",
+        );
+        let mut selected = std::collections::BTreeSet::new();
+        let mut anchor = None;
+        apply_row_click(&rows, 0, false, false, &mut selected, &mut anchor);
+        assert_eq!(selected.iter().cloned().collect::<Vec<_>>(), vec!["a.txt"]);
+        apply_row_click(&rows, 2, true, false, &mut selected, &mut anchor);
+        assert_eq!(selected.len(), 3);
+        apply_row_click(&rows, 1, false, true, &mut selected, &mut anchor);
+        assert!(!selected.contains("b.txt"));
+        assert!(selected.contains("a.txt"));
+        apply_row_click(&rows, 0, false, false, &mut selected, &mut anchor);
+        assert_eq!(selected.len(), 1);
+    }
+
+    #[test]
+    fn arrow_keys_move_the_selection() {
+        let rows = build_dir_view(
+            &[mk("a.txt", false, 1), mk("b.txt", false, 2)],
+            "",
+            "",
+        );
+        let mut selected = std::collections::BTreeSet::new();
+        let mut anchor = None;
+        move_row_selection(&rows, 1, &mut selected, &mut anchor);
+        assert!(selected.contains("a.txt"));
+        move_row_selection(&rows, 1, &mut selected, &mut anchor);
+        assert!(selected.contains("b.txt"));
+        move_row_selection(&rows, 1, &mut selected, &mut anchor);
+        assert_eq!(selected.len(), 1);
+        assert!(selected.contains("b.txt"));
+        move_row_selection(&rows, -1, &mut selected, &mut anchor);
+        assert!(selected.contains("a.txt"));
+    }
+
+    #[test]
     fn filter_searches_across_all_levels() {
         let entries = vec![
             mk("TryLook.app/Contents/Resources/icon.icns", false, 40),
@@ -2309,5 +5178,84 @@ mod dir_view_tests {
         let rows = build_dir_view(&entries, "TryLook.app", "icon");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].display_name, "TryLook.app/Contents/Resources/icon.icns");
+    }
+
+    #[test]
+    fn filter_finds_disguised_names_as_they_are_shown() {
+        let entries = vec![mk("invoice\u{202E}fdp.exe", false, 1), mk("README.md", false, 1)];
+        for filter in ["[u+202e]", "invoice[u+202e]fdp.exe", "\u{202E}fdp"] {
+            let rows = build_dir_view(&entries, "", filter);
+            assert_eq!(rows.len(), 1, "{filter}");
+            assert_eq!(rows[0].full_path, "invoice\u{202E}fdp.exe");
+        }
+    }
+
+    #[test]
+    fn an_error_keeps_the_warning_about_unmarked_files() {
+        let text = |unmarked| add_warning("disk full".to_owned(), unmarked_warning(Language::En, unmarked));
+        assert_eq!(text(0), "disk full");
+        assert!(text(2).starts_with("disk full. Files without the internet mark: 2."));
+    }
+
+    #[test]
+    fn cancelled_job_keeps_the_source() {
+        let file = std::env::temp_dir().join(format!("rustyrar-keep-{}.txt", std::process::id()));
+        std::fs::write(&file, "data").unwrap();
+        let delete = |cancel: &CancelToken| {
+            RustyRarApp::delete_sources(std::slice::from_ref(&file), cancel, Language::En)
+        };
+
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        assert_eq!(delete(&cancel), Err(SOURCE_KEPT.to_owned()));
+        assert!(file.exists());
+
+        assert_eq!(delete(&CancelToken::new()), Ok(()));
+        assert!(!file.exists());
+        // It is gone now, so the real error is reported.
+        assert!(delete(&CancelToken::new()).unwrap_err().starts_with(DELETE_FAILED));
+    }
+}
+
+#[cfg(test)]
+mod zip_bomb_tests {
+    use rustyrar_core::{zip_bomb_ratio, ArchiveListing, ArchiveFormat};
+    use std::path::PathBuf;
+
+    fn listing(archive_size: u64, total_uncompressed: u64) -> ArchiveListing {
+        ArchiveListing {
+            archive_path: PathBuf::from("test.zip"),
+            format: ArchiveFormat::Zip,
+            format_label: "ZIP".into(),
+            archive_size,
+            volume_count: 1,
+            total_uncompressed,
+            total_compressed: archive_size,
+            entry_count: 1,
+            folder_count: 0,
+            has_encrypted_entries: false,
+            name_encoding: None,
+            entries: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn below_ratio_returns_none() {
+        assert!(zip_bomb_ratio(&listing(2 * 1024 * 1024, 100 * 1024 * 1024)).is_none());
+    }
+
+    #[test]
+    fn below_size_returns_none() {
+        assert!(zip_bomb_ratio(&listing(1024 * 1024, 100 * 1024 * 1024 / 2)).is_none());
+    }
+
+    #[test]
+    fn bomb_returns_ratio() {
+        assert_eq!(zip_bomb_ratio(&listing(1024 * 1024, 200 * 1024 * 1024)), Some(200));
+    }
+
+    #[test]
+    fn zero_archive_size_does_not_panic() {
+        assert_eq!(zip_bomb_ratio(&listing(0, 100 * 1024 * 1024)), Some(100 * 1024 * 1024));
     }
 }

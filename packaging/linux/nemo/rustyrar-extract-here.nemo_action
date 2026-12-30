@@ -6,5 +6,5 @@ Comment[vi]=RustyRAR: Giải nén tại đây
 Exec=/usr/lib/rustyrar/rustyrar-menu here %F
 Icon-Name=dev.rustyrar.app
 Selection=s
-Extensions=zip;rar;7z;tar;gz;tgz;zst;tzst;
+Extensions=zip;rar;7z;tar;gz;tgz;zst;tzst;xz;txz;bz2;tbz2;tbz;lzma;tlz;Z;taz;lz;lz4;lzo;iso;cab;arj;lzh;lha;cpio;rpm;deb;wim;dmg;xar;msi;chm;squashfs;cbz;cbr;jar;
 Quote=double

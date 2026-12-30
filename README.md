@@ -3,15 +3,16 @@
 <h1 align="center">RustyRAR</h1>
 
 > [!NOTE]
-> **Bản dành cho Linux Mint / Ubuntu.** Kho này dựa trên [Sujalx77/Rustyrar](https://github.com/Sujalx77/Rustyrar) (giấy phép MIT), không phải kho chính thức của tác giả. Thay đổi so với bản gốc:
-> - Sửa lỗi giải nén RAR làm cụt tên tệp có dấu tiếng Việt trên Linux.
-> - Dùng font hệ thống để hiển thị đủ chữ tiếng Việt.
+> **Bản dành cho Linux Mint / Ubuntu.** Kho này dựa trên [Sujalx77/Rustyrar](https://github.com/Sujalx77/Rustyrar) 0.3.19 (giấy phép MIT), không phải kho chính thức của tác giả. Phần thêm vào so với bản gốc:
+> - Rê tệp từ cửa sổ ra thư mục hoặc màn hình để giải nén (X11), nhấp đúp để mở tệp.
+> - Giải nén thêm ISO, CAB, XZ, BZ2, TAR.XZ, TAR.BZ2, DEB, RPM, ARJ, LZH, WIM, DMG... nhờ `7z`.
+> - Sửa lỗi giải nén RAR làm cụt tên tệp có dấu tiếng Việt, dùng font hệ thống để hiển thị đủ chữ.
 > - Cửa sổ giải nén/nén nhanh đóng ngay khi xong.
 > - Gói `.deb` kèm menu chuột phải cho Nemo: `packaging/linux/build-deb.sh`.
 >
-> **[Tải rustyrar_0.3.9_amd64.deb](https://github.com/Lotus-Charity/rustyrar-linux/raw/main/dist/rustyrar_0.3.9_amd64.deb)**, rồi chạy `sudo apt install ./rustyrar_0.3.9_amd64.deb` (Linux Mint 21 trở lên, 64-bit). Các liên kết tải bên dưới là bản Windows của tác giả gốc.
+> **[Tải rustyrar_0.3.19_amd64.deb](https://github.com/Lotus-Charity/rustyrar-linux/raw/main/dist/rustyrar_0.3.19_amd64.deb)**, rồi chạy `sudo apt install ./rustyrar_0.3.19_amd64.deb` (Linux Mint 21 trở lên, 64-bit). Các liên kết tải bên dưới là bản Windows của tác giả gốc.
 
-<p align="center"><b>A fast, memory-safe archive manager for Windows and Linux.</b><br>
+<p align="center"><b>A fast archive manager for Windows and Linux. RAR archives are extract-only: RustyRAR cannot create .rar files.</b><br>
 Written in Rust. <a href="#linux">Build the native Linux app</a>.</p>
 
 <p align="center">
@@ -31,12 +32,9 @@ Written in Rust. <a href="#linux">Build the native Linux app</a>.</p>
 
 ### Download
 
-| | Windows x64 |
-| --- | --- |
-| **Installer (Recommended)** | [RustyRAR-v0.3.1-windows-x64-setup.exe](https://github.com/Sujalx77/Rustyrar/releases/latest/download/RustyRAR-v0.3.1-windows-x64-setup.exe) |
-| **Portable Bundle** | [RustyRAR-v0.3.1-windows-x64.zip](https://github.com/Sujalx77/Rustyrar/releases/latest/download/RustyRAR-v0.3.1-windows-x64.zip) |
-| **GUI Binary Only** | [rustyrar-desktop.exe](https://github.com/Sujalx77/Rustyrar/releases/latest/download/rustyrar-desktop.exe) |
-| **CLI Binary Only** | [rustyrar.exe](https://github.com/Sujalx77/Rustyrar/releases/latest/download/rustyrar.exe) |
+| | Windows x64 | macOS (Universal) |
+| --- | --- | --- |
+| **Installer (Recommended)** | [RustyRAR-v0.3.19-windows-x64-setup.exe](https://github.com/Sujalx77/Rustyrar/releases/latest/download/RustyRAR-v0.3.19-windows-x64-setup.exe) | [RustyRAR-v0.3.19-macos-universal.dmg](https://github.com/Sujalx77/Rustyrar/releases/latest/download/RustyRAR-v0.3.19-macos-universal.dmg) |
 
 [All releases](https://github.com/Sujalx77/Rustyrar/releases) · [SHA-256 checksums](https://github.com/Sujalx77/Rustyrar/releases/latest/download/SHA256SUMS.txt)
 
@@ -87,14 +85,14 @@ Right-click any archive in Windows Explorer and choose **Extract Here**, **Extra
 | `.gz` | Yes | Yes | Yes | - |
 | `.zst` | Yes | Yes | Yes | - |
 
-<sub>*RAR creation uses a proprietary format; use `.7z` or `.zip` when creating archives.</sub>
+<sub>*RAR creation uses a proprietary format; RustyRAR cannot create .rar files and uses the bundled UnRAR library (C/C++) to extract them. Use `.7z` or `.zip` when creating archives.</sub>
 
 ## Desktop vs CLI
 
 Both executables share the same Rust engine (`rustyrar-core`):
 
 - **`rustyrar-desktop.exe`** — Visual desktop explorer, preview pane, drag-and-drop, standalone extraction box, themes (Light / Dark / Soft Gray), and built-in updater.
-- **`rustyrar.exe`** — Fast, zero-dependency terminal CLI for scripts and automation.
+- **`rustyrar.exe`** — Fast terminal CLI for scripts and automation (no extra runtime when built with the MSVC toolchain; GNU-toolchain builds need `libwinpthread-1.dll`, which the installer bundles).
 
 ```powershell
 rustyrar.exe list bundle.zip
@@ -102,6 +100,8 @@ rustyrar.exe create backup.zip .\folder --level maximum --password "secret"
 rustyrar.exe extract bundle.7z --to-folder
 rustyrar.exe extract bundle.rar --here
 rustyrar.exe test bundle.zip
+rustyrar.exe list old.zip --encoding shift-jis
+rustyrar.exe utf8-names old.zip new.zip
 ```
 
 ## Workspace Layout
@@ -161,9 +161,13 @@ npm install
 npm run build
 cd ..
 cargo test --workspace
-cargo build --release -p rustyrar-cli -p rustyrar-desktop
+cargo build --release -p rustyrar-cli -p rustyrar-desktop -p rustyrar-shell
 makensis scripts\installer.nsi
 ```
+
+Keep `rustyrar_shell.dll` beside `rustyrar-desktop.exe` for the dynamic
+Extract to Folder menu label. The installer registers the DLL when the
+Explorer context menu component is selected.
 
 Builds made with the GNU toolchain (`x86_64-pc-windows-gnu`) may need
 `libwinpthread-1.dll`. The installer script detects this and bundles the DLL.
